@@ -1,17 +1,17 @@
 {
   "name": "experiential-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": "22.x"
   },
   "scripts": {
     "start": "node server.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.26.0",
-    "express": "5.1.0",
+    "@modelcontextprotocol/sdk": "^1.32.0",
+    "express": "^5.1.0",
     "zod": "3.25.76"
   }
 }
