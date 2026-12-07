@@ -1,0 +1,2746 @@
+"""SignalX AI v2 - isolated, paper-only research terminal."""
+import asyncio, datetime as dt, json, math, os, secrets, time, hashlib, hmac
+from contextlib import asynccontextmanager
+from pathlib import Path
+from technical_views import build_views
+from research_backtest import run_research
+import pro_pilot
+import pro_strategy_engine
+import ict_smart_engine
+from zoneinfo import ZoneInfo
+from urllib.parse import quote
+from pydantic import BaseModel, StrictBool, Field
+import httpx
+import psycopg
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, RedirectResponse
+
+ROOT = Path(__file__).parent
+EXPLABS = os.getenv("EXPLABS_API_KEY", "").strip()
+MARKET = os.getenv("TWELVE_DATA_API_KEY", "").strip()
+PAID_KEY = os.getenv("EXPLABS_PAID_API_KEY", "").strip()
+AI_SETTINGS = {"free":True,"paid":False,"discovery":True,"paid_day":"","paid_budget":0.0,"paid_ids":[],"ai_mode":"SMART"}
+PAID_MODELS = []
+PAID_DISCOVERED = 0
+try:
+    PAID_LIMIT = float(os.getenv("AI_PAID_DAILY_USD", "0"))
+except ValueError:
+    PAID_LIMIT = 0.0
+PAID_LOCK = asyncio.Lock()
+FREE_EXHAUSTED = {"free_limit_reached", "promo_credits_now"}
+
+def paid_approved():
+    return bool(STORE_OK and AI_SETTINGS["paid"] and PAID_KEY and PAID_KEY != EXPLABS
+                and bool(AI_SETTINGS.get("paid_ids")) and AI_SETTINGS["paid_day"] == dt.datetime.now(dt.timezone.utc).date().isoformat()
+                and math.isfinite(PAID_LIMIT) and 0 < AI_SETTINGS["paid_budget"] <= PAID_LIMIT)
+
+async def paid_fallback(client, free_model, messages):
+    # Only the owner can authorize via server env; the public UI cannot spend.
+    if not paid_approved():
+        return None, "Pullik rejim uchun egasining ruxsati kerak"
+    async with PAID_LOCK:
+        if not paid_approved():
+            return None, "Pullik ruxsat muddati tugagan"
+        headers = {"Authorization": "Bearer " + PAID_KEY}
+        try:
+            cap = await client.get("https://api.experientiallabs.ai/api/v1/key", headers=headers, timeout=10)
+            cap.raise_for_status()
+            info = cap.json()["data"]
+            limit, remaining = info.get("limit"), info.get("limit_remaining")
+            if (info.get("limit_reset") != "daily" or not isinstance(limit,(float,int))
+                or isinstance(limit,bool) or not math.isfinite(limit) or not 0 < limit <= AI_SETTINGS["paid_budget"]
+                or not isinstance(remaining,(int,float)) or not math.isfinite(remaining) or remaining <= 0):
+                return None, "Provayderdagi kunlik xarajat limiti tekshiruvdan o‘tmadi"
+            if not paid_approved():
+                return None, "Pullik ruxsat muddati tugagan"
+            paid_model = free_model.removesuffix(":free")
+            # Only a platform-funded, pinned route is allowed. BYOK charges are
+            # outside the gateway's credit budget, so never silently use them.
+            routes=await client.get("https://api.experientiallabs.ai/api/models/"+quote(paid_model,safe="")+"/providers",headers=headers,timeout=10)
+            routes.raise_for_status()
+            rows=routes.json().get("providers",[])
+            eligible=[x for x in rows if isinstance(x,dict) and x.get("status")=="active"
+                and x.get("routable") is True and isinstance(x.get("route_id"),str) and x["route_id"]
+                and x.get("billing_source") in ("platform_managed","platform_funded","platform")
+                and not x.get("provider_connection_id") and not x.get("owning_org_id")]
+            if not eligible:return None,"Xavfsiz pullik platforma yo‘nalishi topilmadi (BYOK bloklangan)"
+            if not paid_approved():return None,"Pullik ruxsat tugadi"
+            response = await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers=headers,
+                        json={"model":paid_model,"messages":messages,"max_tokens":1500,
+                        "gateway":{"routing":{"route_id":eligible[0]["route_id"],"allow_fallbacks":False},"retry":{"max_total_attempts":1,"max_attempts_per_route":1}}},timeout=25)
+            if response.status_code != 200:
+                return None, "Pullik API xatosi: " + str(response.status_code)
+            return response, None
+        except Exception:
+            return None, "Pullik so‘rov tekshiruvdan o‘tmadi yoki javob bermadi"
+DB = os.getenv("DATABASE_URL", "").strip()
+TOKEN = os.getenv("APP_TOKEN", "").strip()
+MIN_OWNER_TOKEN_LENGTH = 6
+AUTH_WINDOW_SECONDS = 1800
+AUTH_MAX_FAILURES = 5
+AUTO = os.getenv("PAPER_AUTO", "false").lower() == "true"
+AUTO_SETTINGS = {"enabled":AUTO,"strategies":{k:k!="ob" for k in ("ict","technical","classic","trendline","fibonacci","snr","ob")}}
+SESSION_COOKIE="signalx_session"
+SESSION_SECONDS=7*86400
+READY = bool(EXPLABS and MARKET and DB)
+CATALOG = {"models": [], "updated": None, "error": None}
+CATALOG_LOCK = asyncio.Lock()
+ENGINE_VERSION = pro_strategy_engine.VERSION
+LIVE_TRENDLINE_VERSION = "strict-ai-trendline-v4"
+TRENDLINE_CONSENSUS_VERSION = 2
+
+def live_engine_for(key):
+    return LIVE_TRENDLINE_VERSION if key=="trendline" else ict_smart_engine.VERSION if key=="ict" else pro_strategy_engine.engine_for(key)
+MIN_AI_MODELS = 2
+MODEL_BATCH = 4
+MODEL_SCAN_SECONDS = 120
+MIN_RANK_SAMPLES = 30
+COOLDOWN = {}
+EXPLABS_RETRY_UNTIL=0.0
+EXPLABS_PROBE_HISTORY={}
+SYMBOLS = ("XAU/USD", "BTC/USD")
+IDS = {"XAU/USD": 1, "BTC/USD": 2}
+LOCK = asyncio.Lock()
+TIMEFRAMES = {"M1":("1min",60),"M5":("5min",300),"M15":("15min",900),"M30":("30min",1800),"M45":("45min",2700),"H1":("1h",3600),"H2":("2h",7200),"H4":("4h",14400),"H8":("8h",28800),"D1":("1day",86400),"W1":("1week",604800),"MN1":("1month",2678400)}
+TF_CACHE = {}
+TRENDLINE_HISTORY_LIMIT=2000
+TRENDLINE_HISTORY_RETRY={}
+BASE_CACHE = {}
+MARKET_RETRY_UNTIL=0.0
+MARKET_REQUEST_LOCK=asyncio.Lock()
+MARKET_NEXT=0.0
+BTC_SOURCE="twelve"
+COINBASE_CACHE={}
+COINBASE_LOCK=asyncio.Lock()
+DISPLAY_CANDLE_CACHE = {}
+AI_MODES = ("ECO","SMART","MAX_POWER")
+FREE_QUOTA = {"available":False,"limit":None,"used":None,"remaining":None,"reset":None,"updated":None,"error":"Hali tekshirilmagan"}
+QUOTA_LOCK = asyncio.Lock()
+def new_state():
+    return {"balance": 10000.0, "last_bar": 0, "last_scan": 0, "position": None,
+         "pending": None, "votes": [], "features": {}, "signal": "WAIT", "note": "API setup required",
+         "journal": [], "chart": [], "day": "", "day_start": 10000.0, "day_trades": 0,
+         "halted": False, "updated": None, "last_poll": 0, "model_stats": {}, "model_trials": [], "model_rotation": 0,"strategy_timeframes":{},"strategy_scans":{}}
+STATES = {symbol: new_state() for symbol in SYMBOLS}
+
+def analysis_enabled(symbol):
+    return STATES[symbol].get("analysis_enabled", True) is True
+
+def analysis_controls():
+    return {symbol: analysis_enabled(symbol) for symbol in SYMBOLS}
+
+STORE_OK = False
+RESEARCH_RESULTS={}
+RESEARCH_TASKS={}
+RESEARCH_ATTEMPTS={}
+
+def utcnow():
+    return dt.datetime.now(dt.timezone.utc)
+
+def db_url():
+    return DB.replace("postgresql+psycopg://", "postgresql://", 1)
+
+def gold_session_open(timestamp):
+    # Standard spot gold session in New York local time (DST aware).
+    local=dt.datetime.fromtimestamp(timestamp,ZoneInfo("America/New_York"))
+    day,hour=local.weekday(),local.hour
+    if day==5 or (day==4 and hour>=17) or (day==6 and hour<18):
+        return False
+    if day<4 and hour==17:return False
+    return True
+
+def valid_market_bar(symbol,start,end):
+    if symbol!="XAU/USD":return True
+    # Ignore provider-filled bars with an open/close during scheduled closure.
+    # Higher intraday bars crossing the maintenance break are conservatively omitted.
+    if not gold_session_open(start) or not gold_session_open(end-1):return False
+    for t in range(start+3600,end,3600):
+        if not gold_session_open(t):return False
+    return True
+
+def chart_ema_series(rows, period, limit=400):
+    if len(rows)<period:return []
+    value=rows[0][4];points=[]
+    for i,b in enumerate(rows):
+        if i:value+=(b[4]-value)*2/(period+1)
+        if i>=period-1:points.append([b[0],value])
+    return points[-limit:]
+
+def save_strategy_chart_feed(state, tf, ends, configured):
+    # Reuse the analysis feed: viewing charts never consumes additional market API calls.
+    cache=state.setdefault("strategy_chart_feed",{})
+    # Persist actual M5 history through deployments; do not alter analysis inputs.
+    if tf.get("M5"):
+        old=state.get("ict_m5_history",{})
+        rows=merge_trendline_history(old.get("bars",[]),tf["M5"],2000)
+        state["ict_m5_history"]={"bars":rows,"close":ends["M5"],"source":"native","updated":utcnow().isoformat()}
+    for frame in set(configured.values()):
+        rows=tf.get(frame)
+        if rows:
+            record={"bars":rows[-400:],"close":ends[frame],"updated":utcnow().isoformat()}
+            if frame==configured["technical"]:
+                record["ema"]={str(n):[[rows[i][0],pro_strategy_engine.technical_ema([x[4] for x in rows[max(0,i-399):i+1]],n)] for i in range(max(n-1,len(rows)-400),len(rows))] for n in (20,50,200)}
+            cache[frame]=record
+    for frame in list(cache):
+        if frame not in configured.values():cache.pop(frame,None)
+
+def update_technical_views(state,tf,ends):
+    try:
+        result=build_views(tf,ends)
+        if result is not None:state["technical_views"]=result
+    except (ValueError,KeyError,TypeError,ArithmeticError):
+        # The independent report must not interrupt existing trading strategies.
+        pass
+
+def remember_strategy_signal(state,key,setup):
+    # These are AI-confirmed technical signal plans, not fills or backtested trades.
+    if setup.get("signal") not in ("BUY","SELL"):return
+    lv=setup.get("levels",{})
+    if not all(isinstance(lv.get(k),(int,float)) and math.isfinite(lv[k]) for k in ("entry","sl","tp1","tp2")):return
+    frame=setup.get("timeframe")
+    opened=setup.get("candle_open")
+    if not opened or not frame:return
+    history=state.setdefault("strategy_signal_history",{}).setdefault(key,{}).setdefault(frame,[])
+    signal_id=f"{frame}:{opened}:{setup['signal']}"
+    if any(x.get("id")==signal_id for x in history):return
+    history.append({"id":signal_id,"time":opened,"candle_close":setup.get("candle_close"),"confirmed_at":utcnow().isoformat(),"engine":setup.get("engine"),"side":setup["signal"],"timeframe":frame,"levels":dict(lv),"atr":setup.get("atr"),"ai_confirmations":setup.get("ai_confirmations"),"ai_required":setup.get("ai_required")})
+    del history[:-60]
+
+def remember_ai_snapshot(state, votes, timestamp, timeframes=None):
+    # Display-only history. Never read this field in signal or order logic.
+    if not timestamp or not isinstance(votes,list):
+        return
+    valid=[v for v in votes if isinstance(v,dict) and v.get("side") in ("BUY","SELL","WAIT") and v.get("strategies")]
+    if not valid:
+        return
+    state["last_ai_snapshot"]={"updated":timestamp,"votes":[dict(v) for v in votes if isinstance(v,dict)],
+                               "answered":len(valid),"attempted":len(votes),"timeframes":dict(timeframes or {})}
+
+def init_store():
+    global BTC_SOURCE
+    global STORE_OK
+    if not DB:
+        return
+    with psycopg.connect(db_url(), connect_timeout=8) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS signalx_v2_state (id integer PRIMARY KEY, payload jsonb NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS signalx_v2_auth_guard (id integer PRIMARY KEY, failures integer NOT NULL, window_start double precision NOT NULL, blocked_until double precision NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS signalx_v2_sessions (digest text PRIMARY KEY, expires double precision NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS signalx_v3_research (symbol text PRIMARY KEY, payload jsonb NOT NULL)")
+        for symbol,payload in conn.execute("SELECT symbol,payload FROM signalx_v3_research"):
+            if symbol in STATES and isinstance(payload,dict):RESEARCH_RESULTS[symbol]=payload
+        auto=conn.execute("SELECT payload FROM signalx_v2_state WHERE id=3").fetchone()
+        if auto and isinstance(auto[0],dict):
+            AUTO_SETTINGS["enabled"]=auto[0].get("enabled") is True
+            saved=auto[0].get("strategies",{})
+            if isinstance(saved,dict):
+                for k in AUTO_SETTINGS["strategies"]:AUTO_SETTINGS["strategies"][k]=saved.get(k,k!="ob") is True
+        settings=conn.execute("SELECT payload FROM signalx_v2_state WHERE id=0").fetchone()
+        if settings and isinstance(settings[0],dict):
+            for k in AI_SETTINGS:
+                if k in settings[0]:AI_SETTINGS[k]=settings[0][k]
+        for symbol, ident in IDS.items():
+            row = conn.execute("SELECT payload FROM signalx_v2_state WHERE id=%s", (ident,)).fetchone()
+            if row:
+                STATES[symbol].update(row[0])
+            state=STATES[symbol]
+            state.pop("pro_report",None)
+            # Discard old unfiltered display caches once; preserve trade journal and balance.
+            if symbol=="XAU/USD" and not state.get("gold_session_filter_v1"):
+                state["strategy_chart_feed"]={}
+                state["chart"]=[]
+                state["strategies"]={}
+                state["votes"]=[]
+                state["signal"]="WAIT"
+                state["last_poll"]=0
+                state["strategy_scans"]={}
+                state["gold_session_filter_v1"]=True
+                if not gold_session_open(time.time()):
+                    state["pending"]=None
+                    state["note"]="XAU/USD bozori yopiq · oxirgi haqiqiy sessiya shamlari tayyorlanmoqda"
+            # New deployment may have no chart cache yet. Start the existing worker
+            # immediately; strategy_scans still deduplicate AI requests by closed candle.
+            if any(not state.get("strategy_chart_feed",{}).get(f,{}).get("bars") for f in configured_timeframes(state).values()):
+                state["last_poll"]=0
+            # Migrate only actual retained answers with a recorded analysis time.
+            # Never infer BUY/SELL from coverage counters or stale strategy votes.
+            if not state.get("last_ai_snapshot"):
+                remember_ai_snapshot(state,state.get("votes",[]),state.get("model_coverage",{}).get("updated"))
+            if state.get("engine_version") != ENGINE_VERSION:
+                state["votes"]=[]
+                state["strategies"]={}
+                state["signal"]="WAIT"
+                state["note"]="PRO algoritmlariga o‘tildi; yangi yopilgan sham kutilmoqda"
+                state["last_poll"]=0
+                state["strategy_scans"]={}
+                state["strategy_chart_feed"]={}
+                state["strategy_ai_history"]={}
+                state["last_ai_snapshot"]={}
+                state["pending"]=None
+                state["model_trials"]=[]
+                state["engine_version"]=ENGINE_VERSION
+            if state.get("technical_engine")!=pro_strategy_engine.TECHNICAL_VERSION:
+                for section in ("strategies","strategy_scans","strategy_ai_history"):
+                    state.get(section,{}).pop("technical",None)
+                state["model_trials"]=[t for t in state.get("model_trials",[]) if t.get("key")!="technical"]
+                for stats in state.get("model_stats",{}).values():
+                    if isinstance(stats,dict):stats.pop("technical",None)
+                if state.get("pending") and "technical" in state["pending"].get("strategies",[]):state["pending"]=None
+                state["last_poll"]=0
+                state.pop("chart_stale_base",None)
+                state["technical_engine"]=pro_strategy_engine.TECHNICAL_VERSION
+            if state.get("fibonacci_engine")!=pro_strategy_engine.FIB_VERSION:
+                for section in ("strategies","strategy_scans","strategy_ai_history"):
+                    state.get(section,{}).pop("fibonacci",None)
+                state["model_trials"]=[t for t in state.get("model_trials",[]) if t.get("key")!="fibonacci"]
+                for stats in state.get("model_stats",{}).values():
+                    if isinstance(stats,dict):stats.pop("fibonacci",None)
+                if state.get("pending") and "fibonacci" in state["pending"].get("strategies",[]):state["pending"]=None
+                state["last_poll"]=0
+                state["fibonacci_engine"]=pro_strategy_engine.FIB_VERSION
+            if state.get("classic_engine")!=pro_strategy_engine.CLASSIC_VERSION:
+                for section in ("strategies","strategy_scans","strategy_ai_history"):
+                    state.get(section,{}).pop("classic",None)
+                state["model_trials"]=[t for t in state.get("model_trials",[]) if t.get("key")!="classic"]
+                for stats in state.get("model_stats",{}).values():
+                    if isinstance(stats,dict):stats.pop("classic",None)
+                if state.get("pending") and "classic" in state["pending"].get("strategies",[]):state["pending"]=None
+                state["last_poll"]=0
+                state["classic_engine"]=pro_strategy_engine.CLASSIC_VERSION
+            if state.get("snr_engine")!=pro_strategy_engine.SNR_VERSION:
+                for section in ("strategies","strategy_scans","strategy_ai_history"):
+                    state.get(section,{}).pop("snr",None)
+                state["model_trials"]=[t for t in state.get("model_trials",[]) if t.get("key")!="snr"]
+                for stats in state.get("model_stats",{}).values():
+                    if isinstance(stats,dict):stats.pop("snr",None)
+                if state.get("pending") and "snr" in state["pending"].get("strategies",[]):state["pending"]=None
+                state["last_poll"]=0
+                state["snr_engine"]=pro_strategy_engine.SNR_VERSION
+            if state.get("ict_engine")!=ict_smart_engine.VERSION:
+                state.get("strategies",{}).pop("ict",None)
+                state.get("strategy_scans",{}).pop("ict",None)
+                state.get("strategy_ai_history",{}).pop("ict",None)
+                state["model_trials"]=[t for t in state.get("model_trials",[]) if t.get("key")!="ict"]
+                for stats in state.get("model_stats",{}).values():
+                    if isinstance(stats,dict):stats.pop("ict",None)
+                if state.get("pending") and "ict" in state["pending"].get("strategies",[]):state["pending"]=None
+                state["last_poll"]=0
+                state.pop("chart_stale_base",None)
+                state["ict_engine"]=ict_smart_engine.VERSION
+            if state.get("trendline_history_version")!=1:
+                state.pop("trendline_chart_feed",None)
+                state.pop("chart_stale_base",None)
+                state["last_poll"]=0
+                state["trendline_history_version"]=1
+            if state.get("trendline_consensus_version")!=TRENDLINE_CONSENSUS_VERSION:
+                state.get("strategies",{}).pop("trendline",None)
+                state.get("strategy_scans",{}).pop("trendline",None)
+                if state.get("pending") and "trendline" in state["pending"].get("strategies",[]):state["pending"]=None
+                state["last_poll"]=0
+                state["trendline_consensus_version"]=TRENDLINE_CONSENSUS_VERSION
+            if state.get("trendline_engine")!=LIVE_TRENDLINE_VERSION:
+                state.get("strategies",{}).pop("trendline",None)
+                state.get("strategy_scans",{}).pop("trendline",None)
+                state.get("strategy_ai_history",{}).pop("trendline",None)
+                state["model_trials"]=[t for t in state.get("model_trials",[]) if t.get("key")!="trendline"]
+                if state.get("pending") and "trendline" in state["pending"].get("strategies",[]):state["pending"]=None
+                state["last_poll"]=0
+                state.pop("chart_stale_base",None)
+                state["trendline_engine"]=LIVE_TRENDLINE_VERSION
+        if STATES["BTC/USD"].get("market_source")=="Coinbase BTC-USD spot":BTC_SOURCE="coinbase"
+        STORE_OK = True
+
+def persist(symbol):
+    with psycopg.connect(db_url(), connect_timeout=8) as conn:
+        conn.execute("INSERT INTO signalx_v2_state (id,payload) VALUES (%s,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
+                     (IDS[symbol], json.dumps(STATES[symbol], allow_nan=False)))
+
+def persist_research(symbol,result):
+    with psycopg.connect(db_url(),connect_timeout=8) as conn:
+        conn.execute("INSERT INTO signalx_v3_research(symbol,payload) VALUES (%s,%s::jsonb) ON CONFLICT(symbol) DO UPDATE SET payload=excluded.payload",(symbol,json.dumps(result,allow_nan=False)))
+
+def schedule_research(symbol,tf,configured):
+    if not analysis_enabled(symbol):return
+    # Separate bounded CPU task; the execution engine never consumes this output.
+    cfg=dict(configured);now=time.time()
+    signature=json.dumps(cfg,sort_keys=True)
+    old=RESEARCH_RESULTS.get(symbol,{})
+    task=RESEARCH_TASKS.get(symbol)
+    if task and not task.done():return
+    if old.get("config")==cfg and old.get("version")=="research-ict-v6-technical-v3-v3" and now-old.get("generated_ts",0)<86400:return
+    attempt=RESEARCH_ATTEMPTS.get(symbol)
+    if attempt and attempt[0]==signature and now-attempt[1]<3600:return
+    RESEARCH_ATTEMPTS[symbol]=(signature,now)
+    snapshot={k:list(v) for k,v in tf.items()}
+    async def run():
+        try:
+            result=await asyncio.to_thread(run_research,symbol,snapshot,cfg,{k:v[1] for k,v in TIMEFRAMES.items()},trend_context,features,strategy_set)
+            result.update(config=cfg,generated_ts=time.time(),generated=utcnow().isoformat(),version="research-ict-v6-technical-v3-v3")
+            await asyncio.to_thread(persist_research,symbol,result)
+            RESEARCH_RESULTS[symbol]=result
+        except Exception as exc:
+            RESEARCH_RESULTS[symbol]={"status":"error","reason":type(exc).__name__,"config":cfg,"generated_ts":time.time()}
+    RESEARCH_TASKS[symbol]=asyncio.create_task(run())
+
+def persist_settings(settings):
+    with psycopg.connect(db_url(),connect_timeout=8) as conn:
+        conn.execute("INSERT INTO signalx_v2_state (id,payload) VALUES (0,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",(json.dumps(settings,allow_nan=False),))
+
+def structural_plan(side,levels,entry_price,bar):
+    d=1 if side=="BUY" else -1
+    if side not in ("BUY","SELL"):return None
+    try:sl,t1,t2=(float(levels[k]) for k in ("sl","tp1","tp2"))
+    except (TypeError,KeyError,ValueError):return None
+    if not all(math.isfinite(v) and v>0 for v in (entry_price,sl,t1,t2)):return None
+    risk=(entry_price-sl)*d
+    if risk<=0 or (t1-entry_price)*d<=0 or (t2-t1)*d<0 or (t2-entry_price)*d<risk:return None
+    if (bar[3]<=sl or bar[2]>=t1) if d==1 else (bar[2]>=sl or bar[3]<=t1):return None
+    return {"sl":sl,"tp1":t1,"tp2":t2,"tp":t2,"risk":risk,"partial_done":False}
+
+def structural_exit(p,bar):
+    t,o,h,l,c=bar;buy=p["side"]=="BUY"
+    if (l<=p["sl"] if buy else h>=p["sl"]):return [("SL",min(o,p["sl"]) if buy else max(o,p["sl"]),1.0 if not p.get("partial_done") else .5)]
+    hit1=h>=p["tp1"] if buy else l<=p["tp1"]
+    hit2=h>=p["tp2"] if buy else l<=p["tp2"]
+    exits=[]
+    if hit1 and not p.get("partial_done"):exits.append(("TP1",p["tp1"],.5))
+    if hit2:exits.append(("TP",p["tp2"],.5))
+    return exits
+
+def autotrade_view():
+    return {"enabled":AUTO_SETTINGS["enabled"],"strategies":dict(AUTO_SETTINGS["strategies"]),"paper_only":True,"research_locked":[],
+            "operational":bool(READY and STORE_OK),"symbols":{k:bool(AUTO_SETTINGS["enabled"] and any(AUTO_SETTINGS["strategies"].values()) and READY and STORE_OK and analysis_enabled(k) and not v["halted"]) for k,v in STATES.items()}}
+
+def auto_allowed(keys):
+    # All execution here is virtual; real broker orders are never submitted.
+    return bool(AUTO_SETTINGS["enabled"] and keys and all(AUTO_SETTINGS["strategies"].get(k,False) for k in keys))
+
+def persist_auto(settings):
+    with psycopg.connect(db_url(),connect_timeout=8) as conn:
+        conn.execute("INSERT INTO signalx_v2_state (id,payload) VALUES (3,%s::jsonb) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",(json.dumps(settings,allow_nan=False),))
+
+def session_digest(raw):
+    return hmac.new(raw.encode("utf-8"),TOKEN.encode("utf-8"),hashlib.sha256).hexdigest()
+
+def create_session():
+    raw=secrets.token_urlsafe(32)
+    with psycopg.connect(db_url(),connect_timeout=8) as conn:
+        conn.execute("DELETE FROM signalx_v2_sessions WHERE expires<=%s",(time.time(),))
+        conn.execute("INSERT INTO signalx_v2_sessions (digest,expires) VALUES (%s,%s)",(session_digest(raw),time.time()+SESSION_SECONDS))
+    return raw
+
+def session_valid(raw):
+    if not STORE_OK or len(TOKEN)<MIN_OWNER_TOKEN_LENGTH or not raw or len(raw)>128:return False
+    with psycopg.connect(db_url(),connect_timeout=8) as conn:
+        return conn.execute("SELECT 1 FROM signalx_v2_sessions WHERE digest=%s AND expires>%s",(session_digest(raw),time.time())).fetchone() is not None
+
+def revoke_session(raw):
+    if raw and len(raw)<=128 and STORE_OK:
+        with psycopg.connect(db_url(),connect_timeout=8) as conn:
+            conn.execute("DELETE FROM signalx_v2_sessions WHERE digest=%s",(session_digest(raw),))
+
+def ai_mode():
+    return AI_SETTINGS.get("ai_mode") if AI_SETTINGS.get("ai_mode") in AI_MODES else "SMART"
+
+def usage_record(day,gid,status,tokens):
+    with psycopg.connect(db_url(),connect_timeout=4) as conn:
+        conn.execute("SET LOCAL statement_timeout = '2000ms'")
+        row=conn.execute("""INSERT INTO signalx_external_usage_day
+          (day,provider,requests,success,tokens,missing_tokens) VALUES (%s,%s,1,%s,%s,%s)
+          ON CONFLICT(day,provider) DO UPDATE SET requests=signalx_external_usage_day.requests+1,
+          success=signalx_external_usage_day.success+excluded.success,
+          tokens=signalx_external_usage_day.tokens+excluded.tokens,
+          missing_tokens=signalx_external_usage_day.missing_tokens+excluded.missing_tokens
+          RETURNING requests,success,tokens,missing_tokens""",(day,gid,int(status==200),tokens or 0,int(tokens is None))).fetchone()
+        return dict(zip(("requests","success","tokens","missing_tokens"),row))
+
+def init_external_usage():
+    with psycopg.connect(db_url(),connect_timeout=5) as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS signalx_external_usage_day
+          (day text NOT NULL,provider text NOT NULL,requests bigint NOT NULL,success bigint NOT NULL,
+          tokens bigint NOT NULL,missing_tokens bigint NOT NULL,PRIMARY KEY(day,provider))""")
+        conn.execute("CREATE TABLE IF NOT EXISTS signalx_external_usage_meta (id integer PRIMARY KEY,started_at timestamptz NOT NULL)")
+        conn.execute("INSERT INTO signalx_external_usage_meta VALUES (1,now()) ON CONFLICT DO NOTHING")
+        started=conn.execute("SELECT started_at FROM signalx_external_usage_meta WHERE id=1").fetchone()[0]
+        rows=conn.execute("SELECT day,provider,requests,success,tokens,missing_tokens FROM signalx_external_usage_day WHERE day=%s",(pro_pilot.usage_day(),)).fetchall()
+    pro_pilot.USAGE_CACHE={(d,p):dict(zip(("requests","success","tokens","missing_tokens"),vals)) for d,p,*vals in rows}
+    pro_pilot.USAGE_TRACKING_SINCE=started.isoformat()
+    pro_pilot.USAGE_RECORDER=usage_record
+    pro_pilot.USAGE_READY=True
+
+def settings_view():
+    return {**AI_SETTINGS,"ai_mode":ai_mode(),"free_quota":dict(FREE_QUOTA),"external_quota":pro_pilot.quota_rows(),"paid_active":paid_approved(),"owner_configured":len(TOKEN)>=MIN_OWNER_TOKEN_LENGTH,
+            "paid_key_configured":bool(PAID_KEY and PAID_KEY!=EXPLABS),
+            "max_daily_usd":PAID_LIMIT if math.isfinite(PAID_LIMIT) and PAID_LIMIT>0 else 0,
+            "utc_day":dt.datetime.now(dt.timezone.utc).date().isoformat()}
+
+class AIControl(BaseModel):
+    free:StrictBool
+    paid:StrictBool
+    discovery:StrictBool
+    paid_budget:float=Field(default=0,ge=0)
+    approve_today:StrictBool=False
+    paid_ids:list[str]=Field(default_factory=list,max_length=20)
+    ai_mode:str="SMART"
+
+def check_owner_auth(auth):
+    if len(TOKEN)<MIN_OWNER_TOKEN_LENGTH:return 401
+    if not STORE_OK:return 503
+    now=time.time()
+    with psycopg.connect(db_url(),connect_timeout=8) as conn:
+        conn.execute("INSERT INTO signalx_v2_auth_guard VALUES (1,0,%s,0) ON CONFLICT(id) DO NOTHING",(now,))
+        failures,started,blocked=conn.execute("SELECT failures,window_start,blocked_until FROM signalx_v2_auth_guard WHERE id=1 FOR UPDATE").fetchone()
+        now=time.time()
+        if blocked>now:return 429
+        if now-started>=AUTH_WINDOW_SECONDS or blocked:
+            failures,started,blocked=0,now,0
+        if secrets.compare_digest((auth or "").encode("utf-8"),("Bearer "+TOKEN).encode("utf-8")):
+            conn.execute("UPDATE signalx_v2_auth_guard SET failures=0,window_start=%s,blocked_until=0 WHERE id=1",(now,))
+            return 200
+        failures+=1
+        if failures>=AUTH_MAX_FAILURES:blocked=now+AUTH_WINDOW_SECONDS
+        conn.execute("UPDATE signalx_v2_auth_guard SET failures=%s,window_start=%s,blocked_until=%s WHERE id=1",(failures,started,blocked))
+        return 429 if blocked else 401
+
+async def guard(auth):
+    try:
+        status=await asyncio.to_thread(check_owner_auth,auth)
+    except Exception:
+        raise HTTPException(503,"Parol himoyasi vaqtincha mavjud emas")
+    if status==429:raise HTTPException(429,"Ko‘p noto‘g‘ri urinish. 30 daqiqalik blok.",headers={"Retry-After":str(AUTH_WINDOW_SECONDS)})
+    if status==503:raise HTTPException(503,"Baza yoki parol himoyasi mavjud emas")
+    if status!=200:raise HTTPException(401,"APP_TOKEN sozlanmagan yoki parol noto‘g‘ri")
+
+def entry(STATE, kind, **fields):
+    STATE["journal"] = ([{"time": utcnow().isoformat(), "kind": kind, **fields}] + STATE["journal"])[:150]
+
+async def twelve_history(client,params):
+    global MARKET_RETRY_UNTIL,MARKET_NEXT
+    async with MARKET_REQUEST_LOCK:
+        if time.monotonic()<MARKET_RETRY_UNTIL:raise ValueError("Twelve Data quota cooldown")
+        delay=MARKET_NEXT-time.monotonic()
+        if delay>0:await asyncio.sleep(delay)
+        MARKET_NEXT=time.monotonic()+8
+        response=await client.get("https://api.twelvedata.com/time_series",params=params,timeout=15)
+        try:body=response.json()
+        except ValueError:body={}
+        if response.status_code==429 or str(body.get("code"))=="429":
+            MARKET_RETRY_UNTIL=time.monotonic()+900
+            print("MARKET_QUOTA_COOLDOWN Twelve Data HTTP 429; 900 seconds",flush=True)
+        return response
+
+def coinbase_rows(payload,seconds,start,end):
+    if not isinstance(payload,list):raise ValueError("Coinbase candle response invalid")
+    out={}
+    for x in payload:
+        try:
+            t,l,h,o,c=int(x[0]),float(x[1]),float(x[2]),float(x[3]),float(x[4])
+            if start<=t and t+seconds<=end and t%seconds==0 and all(math.isfinite(v) and v>0 for v in (o,h,l,c)) and l<=min(o,c)<=max(o,c)<=h:
+                out[t]=[t,o,h,l,c]
+        except (ValueError,TypeError,IndexError,OverflowError):continue
+    return out
+
+async def coinbase_bars(client,frame,limit=400):
+    # Only BTC-USD spot, never a USDT or tokenized gold substitute.
+    seconds=TIMEFRAMES[frame][1]
+    if frame in ("W1","MN1"):raise ValueError("Coinbase weekly/monthly candles unsupported")
+    gran=next((x for x in (86400,21600,3600,900,300,60) if x<=seconds and seconds%x==0),None)
+    if not gran:raise ValueError("Coinbase interval unsupported")
+    ratio=seconds//gran
+    # Bound costly weekly history; no synthetic gap filling.
+    wanted=min(limit*ratio+ratio,12000)
+    now=int(time.time());end=now//seconds*seconds;start=end-wanted*gran
+    async with COINBASE_LOCK:
+        cache=COINBASE_CACHE.get(gran,{})
+        if cache:
+            oldest=min(cache);newest=max(cache)
+            if oldest<=start+gran and newest+gran>=end:
+                pass
+            elif oldest<=start+gran and newest+gran>=start:
+                start_fetch=max(start,newest-2*gran)
+                for a in range(start_fetch,end,299*gran):
+                    b=min(end,a+299*gran)
+                    resp=await client.get("https://api.exchange.coinbase.com/products/BTC-USD/candles",params={"granularity":gran,"start":dt.datetime.fromtimestamp(a,dt.timezone.utc).isoformat(),"end":dt.datetime.fromtimestamp(b,dt.timezone.utc).isoformat()},timeout=10)
+                    resp.raise_for_status();cache.update(coinbase_rows(resp.json(),gran,a,b))
+                    await asyncio.sleep(.15)
+            else:cache={}
+        if not cache or min(cache)>start+gran:
+            # Preserve the already fetched recent window; fill only missing prefix.
+            finish=min(cache) if cache else end
+            for a in range(start,finish,299*gran):
+                b=min(finish,a+299*gran)
+                resp=await client.get("https://api.exchange.coinbase.com/products/BTC-USD/candles",params={"granularity":gran,"start":dt.datetime.fromtimestamp(a,dt.timezone.utc).isoformat(),"end":dt.datetime.fromtimestamp(b,dt.timezone.utc).isoformat()},timeout=10)
+                resp.raise_for_status();cache.update(coinbase_rows(resp.json(),gran,a,b))
+                await asyncio.sleep(.15)
+        if not cache:raise ValueError("Coinbase candles empty")
+        COINBASE_CACHE[gran]={t:cache[t] for t in sorted(cache)[-12000:]}
+        grouped={}
+        for t,row in sorted(cache.items()):
+            if t>=start and t+gran<=end:grouped.setdefault(t//seconds*seconds,[]).append(row)
+        rows=[]
+        for t,g in sorted(grouped.items()):
+            if len(g)==ratio and g[0][0]==t and g[-1][0]==t+seconds-gran:
+                rows.append([t,g[0][1],max(x[2] for x in g),min(x[3] for x in g),g[-1][4]])
+        if len(rows)<24 or rows[-1][0]+seconds<end:raise ValueError("Coinbase history incomplete or stale")
+        return rows[-limit:],rows[-1][0]+seconds
+
+async def candles(client, symbol):
+    global BTC_SOURCE
+    if symbol=="BTC/USD" and BTC_SOURCE=="coinbase":
+        return (await coinbase_bars(client,"M5",2400))[0]
+    try:return await twelve_candles(client,symbol)
+    except (ValueError,httpx.HTTPError,KeyError,TypeError):
+        if symbol!="BTC/USD":raise
+        # Do not switch a live paper position or pending plan between feeds.
+        state=STATES[symbol]
+        if state.get("position") or state.get("pending"):raise
+        rows,_=await coinbase_bars(client,"M5",2400)
+        BTC_SOURCE="coinbase"
+        for key in list(TF_CACHE):
+            if key[0]==symbol:TF_CACHE.pop(key,None)
+        state.pop("trendline_chart_feed",None)
+        state.pop("strategy_chart_feed",None)
+        state.pop("chart_stale_base",None)
+        for key in list(DISPLAY_HISTORY):
+            if key[0]==symbol:DISPLAY_HISTORY.pop(key,None)
+        DISPLAY_CANDLE_CACHE.pop(symbol,None)
+        state["strategy_scans"]={}
+        state["strategy_ai_history"]={}
+        state["model_trials"]=[]
+        state["strategies"]={}
+        state["market_source"]="Coinbase BTC-USD spot"
+        state["last_bar"]=rows[-1][0]
+        print("MARKET_FALLBACK BTC/USD Coinbase closed candles "+str(len(rows)),flush=True)
+        return rows
+
+async def twelve_candles(client, symbol):
+    r = await twelve_history(client,{
+        "symbol": symbol, "interval": "5min", "outputsize": 2400, "timezone": "UTC", "apikey": MARKET})
+    d = r.json()
+    if r.status_code != 200 or not isinstance(d.get("values"), list):
+        print("MARKET_HISTORY "+symbol+" M5 HTTP="+str(r.status_code)+" code="+str(d.get("code","unknown"))[:12],flush=True)
+        raise ValueError("Market feed unavailable")
+    now = time.time()
+    rows = {}
+    for x in d["values"]:
+        stamp = dt.datetime.fromisoformat(x["datetime"].replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=dt.timezone.utc)
+        t = int(stamp.timestamp())
+        o, h, l, c = [float(x[k]) for k in ("open", "high", "low", "close")]
+        if all(math.isfinite(v) and v > 0 for v in (o,h,l,c)) and l <= min(o,c) <= max(o,c) <= h and t % 300 == 0 and t+300 <= now and valid_market_bar(symbol,t,t+300):
+            rows[t] = [t,o,h,l,c]
+    out = [rows[t] for t in sorted(rows)]
+    if len(out) < 100:
+        raise ValueError("Not enough closed market candles")
+    return out
+
+def aggregate(rows, sec):
+    groups = {}
+    for b in rows:
+        groups.setdefault(b[0]//sec*sec, []).append(b)
+    out = []
+    for t, g in sorted(groups.items()):
+        if len(g) != sec//300 or g[0][0] != t or g[-1][0] != t+sec-300:
+            continue
+        out.append([t,g[0][1],max(x[2] for x in g),min(x[3] for x in g),g[-1][4]])
+    return out
+
+STRATEGY_DEFAULTS={"ict":"M5","technical":"M5","classic":"M5","trendline":"M5","fibonacci":"M5","ob":"M5","snr":"M5"}
+
+def configured_timeframes(state):
+    saved=state.get("strategy_timeframes",{})
+    return {k:"M5" if k in ("ict","technical","fibonacci","ob","snr","classic") else saved.get(k,STRATEGY_DEFAULTS[k]) if saved.get(k,STRATEGY_DEFAULTS[k]) in TIMEFRAMES else STRATEGY_DEFAULTS[k] for k in STRATEGIES}
+
+def trend_context(frame):
+    seconds=TIMEFRAMES[frame][1]
+    if seconds<3600:return ("H1","H4")
+    if seconds<14400:return ("H4","D1")
+    if seconds<86400:return ("D1","W1")
+    if frame=="D1":return ("W1","MN1")
+    if frame=="W1":return ("W1","MN1")
+    return ("MN1","MN1")
+
+async def native_bars(client,symbol,frame,limit=400):
+    if symbol=="BTC/USD" and BTC_SOURCE=="coinbase":return await coinbase_bars(client,frame,limit)
+    interval,seconds=TIMEFRAMES[frame]
+    now=time.time()
+    # Cache by interval. Market worker still polls at most every five minutes.
+    bucket=int(now)//max(60,min(seconds,3600 if seconds>=86400 else seconds))
+    key=(symbol,frame) if limit==400 else (symbol,frame,limit)
+    old=TF_CACHE.get(key)
+    if old and old[0]==bucket:return old[1:]
+    resp=await twelve_history(client,{"symbol":symbol,"interval":interval,"outputsize":limit,"timezone":"UTC","apikey":MARKET})
+    data=resp.json()
+    if resp.status_code!=200 or not isinstance(data.get("values"),list):
+        print("MARKET_HISTORY "+symbol+" "+frame+" HTTP="+str(resp.status_code)+" code="+str(data.get("code","unknown"))[:12],flush=True)
+        raise ValueError("Selected timeframe feed unavailable")
+    meta=data.get("meta") or {}
+    zone=dt.timezone.utc
+    if seconds>=86400:
+        try:zone=ZoneInfo(meta.get("exchange_timezone") or "UTC")
+        except Exception:zone=dt.timezone.utc
+    by_time={}
+    for x in data["values"]:
+        try:
+            stamp=dt.datetime.fromisoformat(x["datetime"].replace("Z","+00:00"))
+            if stamp.tzinfo is None:stamp=stamp.replace(tzinfo=zone)
+            if seconds>=86400:
+                date=stamp.date()
+                if frame=="W1":date-=dt.timedelta(days=date.weekday())
+                if frame=="MN1":date=date.replace(day=1)
+                stamp=dt.datetime.combine(date,dt.time.min,tzinfo=zone)
+                if frame=="MN1":
+                    end=stamp.replace(year=stamp.year+(stamp.month==12),month=stamp.month%12+1)
+                else:end=stamp+dt.timedelta(days=7 if frame=="W1" else 1)
+                end_ts=int(end.timestamp())
+            else:end_ts=int(stamp.timestamp())+seconds
+            t=int(stamp.timestamp())
+            o,h,l,c=[float(x[k]) for k in ("open","high","low","close")]
+            session_ok=valid_market_bar(symbol,t,end_ts) if seconds<86400 else True
+            if end_ts<=now and session_ok and all(math.isfinite(v) and v>0 for v in (o,h,l,c)) and l<=min(o,c)<=max(o,c)<=h:
+                by_time[t]=([t,o,h,l,c],end_ts)
+        except (ValueError,KeyError,TypeError,OverflowError):continue
+    ordered=[by_time[t] for t in sorted(by_time)]
+    if len(ordered)<24:raise ValueError("Not enough closed timeframe candles")
+    rows=[x[0] for x in ordered];close_ts=ordered[-1][1]
+    TF_CACHE[key]=(bucket,rows,close_ts)
+    return rows,close_ts
+
+def configured_technical_frame(symbol):
+    return configured_timeframes(STATES[symbol])["technical"]
+
+async def timeframe_data(client,symbol,base,frames):
+    tf={"M5":base}
+    ends={"M5":base[-1][0]+300}
+    for frame in sorted(frames|{"M15","H1","H4"},key=lambda k:TIMEFRAMES[k][1]):
+        if frame=="M5":continue
+        seconds=TIMEFRAMES[frame][1]
+        # Reuse the existing M5 feed whenever it has enough complete bars.
+        agg=aggregate(base,seconds) if 300<seconds<=14400 and seconds%300==0 else []
+        if len(agg)>= max(220 if frame in ("H1","H4") else 24,120 if frame=="M30" else 60 if frame=="M15" else 24):
+            tf[frame]=agg;ends[frame]=agg[-1][0]+seconds
+        else:
+            try:tf[frame],ends[frame]=await native_bars(client,symbol,frame)
+            except (ValueError,httpx.HTTPError,KeyError,TypeError):continue
+    # Share the exact validated candles with the original PRO modules. No duplicate vendor calls.
+    DISPLAY_CANDLE_CACHE[symbol]={k:{"bars":v[-500:],"close":ends[k]} for k,v in tf.items() if v and k in ends}
+    return tf,ends
+
+def merge_trendline_history(previous, current, limit=2000):
+    # Only actual closed candles. Current values take precedence on overlap.
+    # Never splice a disjoint older series into the current series.
+    if not current:return []
+    current_times={b[0] for b in current}
+    older=previous if any(b[0] in current_times for b in previous) else []
+    by_time={b[0]:b for b in older}
+    by_time.update({b[0]:b for b in current})
+    return [by_time[t] for t in sorted(by_time)][-limit:]
+
+def trendline_history_due(symbol,state,frame):
+    old=state.get("trendline_chart_feed",{})
+    return old.get("frame")!=frame or (old.get("source")!="native" and time.monotonic()>=TRENDLINE_HISTORY_RETRY.get((symbol,frame),0))
+
+async def refresh_trendline_history(client,symbol,state,tf,ends,configured):
+    frame=configured["trendline"];short=tf.get(frame,[]);close=ends.get(frame)
+    old=state.get("trendline_chart_feed",{})
+    if old.get("frame")!=frame:old={}
+    key=(symbol,frame);now=time.monotonic()
+    # The M5 direct market feed already contains up to 2400 observations.
+    native=[];native_close=None
+    if frame=="M5" and short:
+        native,native_close=short,close
+    elif old.get("source")=="native" and close is not None and old.get("close")==close:
+        return old
+    elif now>=TRENDLINE_HISTORY_RETRY.get(key,0):
+        TRENDLINE_HISTORY_RETRY[key]=now+300
+        try:
+            native,native_close=await native_bars(client,symbol,frame,2400 if symbol=="XAU/USD" else 2000)
+        except (ValueError,httpx.HTTPError,KeyError,TypeError):
+            pass
+    # A delayed native response must not replace a newer valid closed bar.
+    if native and (close is None or native_close>=close):
+        current,close,source=native,native_close,"native"
+    elif short:
+        current,source=short,"fallback"
+    elif old:
+        return old
+    else:return {}
+    if old and old.get("close",0)>close:return old
+    if old.get("source")=="native" and old.get("close")==close and source=="fallback":
+        return old
+    history=merge_trendline_history(old.get("bars",[]),current,TRENDLINE_HISTORY_LIMIT)
+    record={"frame":frame,"bars":history,"close":close,"source":source,"updated":utcnow().isoformat(),
+            "history_key":f"{close}:{history[0][0]}:{len(history)}"}
+    state["trendline_chart_feed"]=record
+    return record
+
+def ema(values, n):
+    v=values[0]
+    for x in values[1:]:
+        v += (x-v)*2/(n+1)
+    return v
+
+def features(rows):
+    if len(rows)<24:
+        raise ValueError("Not enough complete candles")
+    closes=[x[4] for x in rows]
+    e8,e21=ema(closes[-80:],8),ema(closes[-80:],21)
+    prev=rows[-11:-1]
+    hi,lo=max(x[2] for x in prev),min(x[3] for x in prev)
+    bos="BUY" if closes[-1]>hi else "SELL" if closes[-1]<lo else "WAIT"
+    previous="BUY" if ema(closes[:-1],8)>ema(closes[:-1],21) else "SELL"
+    trend="BUY" if e8>e21 else "SELL" if e8<e21 else "WAIT"
+    atr=sum(max(rows[i][2]-rows[i][3],abs(rows[i][2]-rows[i-1][4]),abs(rows[i][3]-rows[i-1][4])) for i in range(len(rows)-14,len(rows)))/14
+    a,b,c=rows[-3:]
+    fvg={"side":"BUY","zone":[a[2],c[3]]} if c[3]>a[2] else {"side":"SELL","zone":[c[2],a[3]]} if c[2]<a[3] else None
+    ob=None
+    if bos!="WAIT":
+        for x in reversed(prev):
+            if (bos=="BUY" and x[4]<x[1]) or (bos=="SELL" and x[4]>x[1]):
+                ob={"side":bos,"zone":[x[3],x[2]]}; break
+    return {"trend":trend,"close":closes[-1],"atr":round(atr,4),"bos":bos,
+            "choch_proxy":bos!="WAIT" and bos!=previous,"fvg":fvg,"ob_proxy":ob,
+            "support":lo,"resistance":hi,"recent_ohlc":rows[-8:]}
+
+STRATEGIES = {
+    "ict": "ICT Trade", "technical": "Technical Trade",
+    "classic": "Classic Trade", "trendline": "Trendline Trade",
+    "fibonacci": "Fibonacci Trade", "ob": "OB Trade", "snr": "SNR Trade"
+}
+
+def confirmed_pivots(bars, field, lookback=100):
+    """Only pivots with two already closed bars on either side."""
+    return [(i,bars[i][field]) for i in range(max(2,len(bars)-lookback),len(bars)-2)
+            if all((bars[i][field]<bars[j][field] if field==3 else bars[i][field]>bars[j][field])
+                   for j in (i-2,i-1,i+1,i+2))]
+
+def momentum_indicators(bars):
+    # Wilder RSI and ADX; EMA200 needs at least 200 observed closes.
+    closes=[b[4] for b in bars]
+    period=14
+    changes=[b-a for a,b in zip(closes,closes[1:])]
+    gains=[max(v,0) for v in changes]; losses=[max(-v,0) for v in changes]
+    up=sum(gains[:period])/period; down=sum(losses[:period])/period
+    for g,l in zip(gains[period:],losses[period:]):
+        up=(up*(period-1)+g)/period;down=(down*(period-1)+l)/period
+    rsi=100*up/(up+down) if up+down else 50
+    tr=[];plus=[];minus=[]
+    for a,b in zip(bars,bars[1:]):
+        tr.append(max(b[2]-b[3],abs(b[2]-a[4]),abs(b[3]-a[4])))
+        u,d=b[2]-a[2],a[3]-b[3]
+        plus.append(u if u>max(0,d) else 0);minus.append(d if d>max(0,u) else 0)
+    adx=None
+    if len(tr)>=2*period-1:
+        t,p,m=sum(tr[:period]),sum(plus[:period]),sum(minus[:period]);dx=[]
+        for i in range(period-1,len(tr)):
+            if i>=period:
+                t=t-t/period+tr[i];p=p-p/period+plus[i];m=m-m/period+minus[i]
+            dx.append(100*abs(p-m)/(p+m) if t>0 and p+m>0 else 0)
+        adx=sum(dx[:period])/period
+        for d in dx[period:]:adx=(adx*(period-1)+d)/period
+    return ema(closes,20),ema(closes,50) if len(closes)>=50 else None,ema(closes,200) if len(closes)>=200 else None,rsi,adx
+
+def select_active_trendline(bars, atr, trend):
+    """Confirmed pivots only. Distance, recency and validity are mandatory."""
+    if len(bars)<24 or not math.isfinite(atr) or atr<=0:return None
+    n=len(bars);last=n-1;c=bars[last];close=c[4];candidates=[]
+    for field,side in ((3,"SELL"),(2,"BUY")):
+        # Rising support breaks SELL; falling resistance breaks BUY.
+        d=1 if side=="BUY" else -1
+        pivots=confirmed_pivots(bars[:-1],field,119)[-24:]
+        for ai,(i,a) in enumerate(pivots[:-2]):
+            for j,b in pivots[ai+1:-1]:
+                if j-i<4 or (b-a)*(1 if field==3 else -1)<.35*atr:continue
+                slope=(b-a)/(j-i)
+                line=lambda k:a+slope*(k-i)
+                now=line(last)
+                if now<=0 or close<=0:continue
+                distance=abs(close-now)/atr
+                if distance>2.5 or abs(close-now)/close>.10:continue
+                # First material close through the line is the only eligible break.
+                breach=next((k for k in range(i+1,n) if (bars[k][4]-line(k))*d>.15*atr),None)
+                if breach is not None:
+                    if breach<=j+2 or last-breach>8:continue
+                    br=bars[breach]
+                    if (br[4]-br[1])*d<.4*atr:continue
+                    if any((bars[k][4]-line(k))*d<-.25*atr for k in range(breach+1,n)):continue
+                limit=breach-3 if breach is not None else last-3
+                hits=[]
+                for k,p in pivots:
+                    if i<=k<=limit and abs(p-line(k))<=.25*atr and (not hits or k-hits[-1]>=3):
+                        hits.append(k)
+                if len(hits)<3 or j not in hits or hits[-1]<=j:continue
+                recent=last-hits[-1]
+                if recent>28:continue
+                # Discard an unbroken line abandoned by a strong move away.
+                if breach is None and any(abs(bars[k][4]-line(k))>4*atr and abs(bars[k][4]-bars[k][1])>=1.2*atr for k in range(hits[-1]+1,n)):continue
+                stop_at=breach if breach is not None else n
+                body_crosses=sum(1 for k in range(i+1,stop_at) if (bars[k][1]-line(k))*d>.2*atr or (bars[k][4]-line(k))*d>.1*atr)
+                cleanliness=1-body_crosses/max(1,stop_at-i-1)
+                if cleanliness<.90:continue
+                o,h,l,p=c[1:];body=abs(p-o);span=h-l
+                reject=span>0 and (p>o and p-l>=.55*span and min(o,p)-l>=.35*body if side=="BUY" else p<o and h-p>=.55*span and h-max(o,p)>=.35*body)
+                retest=(abs(l-now)<=.25*atr and close>now if side=="BUY" else abs(h-now)<=.25*atr and close<now)
+                valid=breach is not None and breach<last and side==trend and retest and reject
+                score=35*(1-distance/2.5)+30*(1-recent/28)+15*cleanliness+15*min(len(hits),6)/6+5*(1-(last-breach)/8 if breach is not None else 0)
+                levels={"anchor1_time":bars[i][0],"anchor1_price":a,"anchor2_time":bars[j][0],"anchor2_price":b,
+                        "trendline_now":now,"touches":len(hits),"last_touch_time":bars[hits[-1]][0],
+                        "distance_atr":round(distance,3),"quality_score":round(score,2),
+                        "breakout_time":bars[breach][0] if breach is not None else None}
+                candidates.append((valid,score,recent,distance,side,levels))
+    if not candidates:return None
+    valid,score,recent,distance,side,levels=max(candidates,key=lambda x:(x[0],x[1],-x[2],-x[3]))
+    return {"side":side,"valid":valid,"levels":levels}
+
+def strategy_set(tf, fs, entry_tf="M15", trend_frames=(), research_trend=None):
+    return pro_strategy_engine.strategy_set(tf,fs,entry_tf,trend_frames,research_trend)
+
+ICT_NEWS_CACHE={"events":[],"fetched":None,"attempt":0}
+async def ict_news_refresh(client):
+    now=time.time()
+    if now-ICT_NEWS_CACHE["attempt"]>=900:
+        ICT_NEWS_CACHE["attempt"]=now
+        for host in ("nfs.faireconomy.media","cdn-nfs.faireconomy.media"):
+            try:
+                resp=await client.get("https://"+host+"/ff_calendar_thisweek.json",timeout=6)
+                resp.raise_for_status()
+                events=resp.json()
+                if ict_smart_engine.news_state(events,time.time(),time.time())["status"]!="UNKNOWN":
+                    ICT_NEWS_CACHE.update(events=events,fetched=time.time(),source=host)
+                    break
+            except (httpx.HTTPError,ValueError,TypeError):continue
+    status=ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"])
+    print("ICT_V5_NEWS "+status["status"],flush=True)
+    return status
+
+def strategy_snapshot(key,frame,tf,ends,symbol):
+    rows=tf.get(frame,[])
+    atr=pro_strategy_engine.CORE["atr"](pro_strategy_engine.candles(rows,220)) if rows else 0
+    result=trendline_trade_setup(rows[-2000:],symbol,atr) if key=="trendline" else ict_smart_engine.evaluate(tf,ends,symbol,ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"])) if key=="ict" else pro_strategy_engine.evaluate(key,tf,frame)
+    if key in ("fibonacci","ob","snr","classic"):result["news"]=ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"])
+    if key in ("ict","fibonacci","ob","snr","classic") and result["news"]["status"]!="CLEAR":
+        result["candidate"]="WAIT";result["reason"]+=" · News filter: "+result["news"]["status"]
+    result.update(timeframe=frame,trend_frames=["D1","H4","H1","M30","M15","M5","M1"] if key=="ict" else ["H4","H1","M15","M5"] if key in ("technical","fibonacci","ob","snr","classic") else [],
+                  candle_close=ends.get(frame),candle_open=rows[-1][0] if rows else None,atr=atr)
+    return result
+
+def historical_strategies(tf,ends,configured,symbol,trend_feed=None):
+    setups={}
+    for key,frame in configured.items():
+        source_tf,source_ends=({frame:trend_feed["bars"]},{frame:trend_feed["close"]}) if key=="trendline" and trend_feed and trend_feed.get("bars") else (tf,ends)
+        result=strategy_snapshot(key,frame,source_tf,source_ends,symbol)
+        result["candidate"]="WAIT";result["signal"]="WAIT";result["historical"]=True
+        result["reason"]="Tarixiy PRO tahlili · "+result["reason"]
+        for k in ("entry","sl","tp1","tp2","rr_tp1","rr_tp2"):result["levels"].pop(k,None)
+        setups[key]=result
+    return setups
+
+def text_model(row):
+    arch=row.get("architecture") if isinstance(row.get("architecture"),dict) else {}
+    output=arch.get("output_modalities") or row.get("output_modalities")
+    if isinstance(output,list) and output and "text" not in output:
+        return False
+    kind=str(row.get("type","")).lower()
+    return kind not in ("embedding","image","audio","video","rerank","speech","transcription")
+
+async def refresh_catalog(client, force=False):
+    async with CATALOG_LOCK:
+        if not force and CATALOG["updated"] and (not AI_SETTINGS["discovery"] or time.time()-CATALOG["updated"]<900):
+            return
+        if not EXPLABS:return
+        try:
+            r=await client.get("https://api.experientiallabs.ai/v1/models",headers={"Authorization":"Bearer "+EXPLABS},timeout=15)
+            r.raise_for_status()
+            rows=r.json().get("data")
+            if not isinstance(rows,list):raise ValueError("invalid catalog")
+            found={}
+            for row in rows:
+                if not isinstance(row,dict):continue
+                mid=row.get("id")
+                if not isinstance(mid,str) or not mid or len(mid)>200:continue
+                found[mid]={"id":mid,"label":str(row.get("name") or mid)[:160],"free":mid.endswith(":free"),"text":text_model(row)}
+            CATALOG.update(models=sorted(found.values(),key=lambda x:x["id"]),updated=time.time(),error=None)
+        except Exception as exc:
+            CATALOG["error"]="Catalog unavailable: "+type(exc).__name__
+
+def model_rank(state, mid, key):
+    st=state.get("model_stats",{}).get(mid,{}).get(key,{})
+    w,l=st.get("wins",0),st.get("losses",0)
+    # Prior smooths small samples; untested models get exploration slots.
+    return ((w+5)/(w+l+10) if w+l>=MIN_RANK_SAMPLES else 0.5,min(w+l,1000))
+
+def unique_free():
+    # Do not count bare and vendor-prefixed aliases of the same slug as separate votes.
+    found={}
+    for row in CATALOG["models"]:
+        if row["free"] and row["text"]:
+            canonical=row["id"].removesuffix(":free").split("/")[-1]
+            if canonical not in found:found[canonical]=row["id"]
+    return list(found.values())
+
+def choose_models(state,strategies):
+    # Oldest attempted first: every eligible model gets a turn even if a
+    # single market scan cannot finish the entire catalog before its deadline.
+    now=time.time()
+    available=[m for m in unique_free() if COOLDOWN.get(m,0)<=now] if AI_SETTINGS["free"] and EXPLABS_RETRY_UNTIL<=now else []
+    attempts=state.setdefault("model_attempts",{})
+    def priority(m):
+        a=attempts.get(m,{})
+        last=a.get("time",0)
+        # Recheck stale or previously unavailable models, otherwise prefer proven responses.
+        return (0 if last and now-last>=600 else 1 if a.get("status")=="OK" else 2 if not last else 3,last,m)
+    return sorted(available,key=priority)
+
+def model_identity(mid):
+    slug=mid.removesuffix(":free").split("/")[-1]
+    return "deepseek-v4.1-flash" if slug=="deepseek-v4.1-flash-free" else slug
+
+def external_vote_models():
+    # A generic free router or an ambiguous relay alias is not an independent
+    # model vote. Those routes remain available for Q&A and manual analysis.
+    return [p for p in pro_pilot.providers() if p["enabled"] and p["id"] in {"groq","groq_qwen","gemini","mistral","cerebras","zai","seek100","sensenova"}] if AI_SETTINGS["free"] else []
+
+def enabled_model_ids():
+    ids=unique_free() if AI_SETTINGS["free"] else []
+    found={model_identity(m):m for m in ids}
+    for p in external_vote_models():found.setdefault(model_identity(p["model"]),p["model"])
+    if paid_approved():
+        for m in AI_SETTINGS.get("paid_ids",[]):
+            if isinstance(m,str) and m and not m.endswith(":free"):
+                found.setdefault(model_identity(m),m)
+    return set(found)
+
+def selected_votes(state,key,votes):
+    allowed=enabled_model_ids()
+    valid=[v for v in votes if v.get("strategies",{}).get(key) in ("BUY","SELL","WAIT") and v.get("model") and model_identity(v["model"]) in allowed]
+    ranked=sorted(valid,key=lambda v:(-model_rank(state,v["model"],key)[0],-model_rank(state,v["model"],key)[1],v["model"]))
+    unique={}
+    for v in ranked:unique.setdefault(model_identity(v["model"]),v)
+    return list(unique.values())
+
+def strategy_consensus(key,side,replies,total):
+    # Input has already been validated and deduplicated by model identity.
+    valid=[v for v in replies if v in ("BUY","SELL","WAIT")]
+    answered=len(valid)
+    dynamic=True
+    rate=.8
+    required=max(3,math.ceil(answered*rate))
+    count=sum(v==side for v in valid) if side in ("BUY","SELL") else 0
+    conflict=any(v in ("BUY","SELL") and v!=side for v in valid)
+    approved=side in ("BUY","SELL") and total>=MIN_AI_MODELS and count>=required and not conflict
+    return {"ai_confirmations":count,"ai_total":total,"ai_required":required,"ai_answered":answered,
+            "ai_policy":"answered" if dynamic else "enabled","ai_threshold_pct":80,
+            "ai_conflict":conflict,"ai_approved":approved}
+
+def record_trials(state, strategies, votes, atr, now):
+    # Prospective independent shadow outcomes. No real orders, no history fitting.
+    trials=state.setdefault("model_trials",[])
+    for key,setup in strategies.items():
+        if setup["candidate"]=="WAIT" or key in ("ict","technical"):continue
+        for side in ("BUY","SELL"):
+            mids=sorted({v["model"] for v in votes if v.get("model") and v.get("strategies",{}).get(key)==side})
+            if mids:
+                trials.append({"key":key,"side":side,"models":mids,"after":now,"atr":setup.get("atr",atr),"entry":None,"timeframe":setup.get("timeframe","M15")})
+    # At most 24h of unresolved trials; old unresolved trials are not scored.
+    state["model_trials"]=trials[-1200:]
+
+def advance_trials(state,bar,symbol):
+    t,o,h,l,c=bar
+    last=state.get("last_bar",0)
+    if last and t-last!=300:
+        state["model_trials"]=[]
+        return
+    retained=[]
+    for trial in state.get("model_trials",[]):
+        if t+300<=trial["after"]:
+            retained.append(trial);continue
+        if t+300-trial["after"]>86400:continue
+        if trial["entry"] is None:
+            if t+300-trial["after"]>900:continue
+            d=max(trial["atr"]*1.5,.50 if symbol=="XAU/USD" else c*.001)
+            trial.update(entry=c,entry_time=t+300,sl=c-d if trial["side"]=="BUY" else c+d,tp=c+d*1.5 if trial["side"]=="BUY" else c-d*1.5)
+            retained.append(trial);continue
+        if t+300<=trial["entry_time"]:
+            retained.append(trial);continue
+        buy=trial["side"]=="BUY"
+        stop=l<=trial["sl"] if buy else h>=trial["sl"]
+        target=h>=trial["tp"] if buy else l<=trial["tp"]
+        if not (stop or target):
+            retained.append(trial);continue
+        price=(min(o,trial["sl"]) if buy else max(o,trial["sl"])) if stop else trial["tp"]
+        cost=.30 if symbol=="XAU/USD" else (trial["entry"]+price)*.001
+        pnl=(price-trial["entry"])*(1 if buy else -1)-cost
+        for mid in trial["models"]:
+            stats=state.setdefault("model_stats",{}).setdefault(mid,{}).setdefault(trial["key"],{"wins":0,"losses":0})
+            stats["wins" if pnl>0 else "losses"]+=1
+    state["model_trials"]=retained
+
+async def refresh_free_quota(client,force=False):
+    # Read the actual organization shared allowance, never infer it from credits.
+    async with QUOTA_LOCK:
+        if not force and FREE_QUOTA["updated"] and time.time()-FREE_QUOTA["updated"]<60:
+            return dict(FREE_QUOTA)
+        try:
+            r=await client.get("https://api.experientiallabs.ai/api/v1/credits",headers={"Authorization":"Bearer "+EXPLABS},timeout=10)
+            r.raise_for_status()
+            body=r.json()
+            core=(body.get("data",body).get("plan") or {}).get("free_core")
+            today=core["today"]
+            limit,used,remaining=(today[k] for k in ("limit_tokens","used_tokens","remaining_tokens"))
+            if not all(type(v) is int and v>=0 for v in (limit,used,remaining)) or not limit or remaining>limit:
+                raise ValueError("invalid token quota")
+            reset=today.get("resets_at")
+            if not isinstance(reset,str) or not reset:raise ValueError("reset missing")
+            FREE_QUOTA.update(available=True,limit=limit,used=used,remaining=remaining,reset=reset,updated=time.time(),error=None)
+        except Exception:
+            FREE_QUOTA.update(available=False,updated=time.time(),error="Provayder token qoldig‘i tasdiqlanmadi; bepul AI vaqtincha bloklandi")
+        return dict(FREE_QUOTA)
+
+def quota_high(q):
+    return bool(q.get("available") and q["remaining"]<=q["limit"]*.1)
+
+def quota_reserve(payload,system,models):
+    # Deliberately conservative estimate, not a measured bill: UTF-8 bytes
+    # plus protocol/question overhead and completion caps for every model.
+    return sum(len(payload.encode("utf-8"))+len(system.encode("utf-8"))+4096+
+               (8192 if ai_mode()=="MAX_POWER" else 4096) for _ in models)
+
+def ai_scope(fs,strategies):
+    frames=set()
+    for setup in strategies.values():
+        if setup.get("reason")=="Not due; ignore":continue
+        frames.add(setup.get("timeframe","M15"))
+        frames.update(setup.get("trend_frames",[]))
+    out={}
+    for k,v in fs.items():
+        if k not in frames:continue
+        item=dict(v)
+        if ai_mode()=="ECO":item["recent_ohlc"]=item.get("recent_ohlc",[])[-3:]
+        out[k]=item
+    return out
+
+async def ai_votes(client, fs, candidate, symbol, strategies):
+    global EXPLABS_RETRY_UNTIL
+    if not analysis_enabled(symbol):return []
+    await refresh_catalog(client)
+    state=STATES[symbol]
+    headers={"Authorization":"Bearer "+EXPLABS}
+    base="https://api.experientiallabs.ai/v1"
+    payload=json.dumps({"symbol":symbol,"closed_candle_features":ai_scope(fs,strategies),"rule_candidate":candidate,"strategies":{k:{f:v for f,v in setup.items() if f in ("candidate","reason","timeframe","trend_frames","levels","atr","candle_close","trendline_market_features","news")} for k,setup in strategies.items()}},separators=(",",":"),ensure_ascii=False)
+    system=("Review paper-trading setups using only the supplied closed candles. No invented news or prices. "
+        "Output ONLY a JSON object, without markdown. Keep reasoning short. "
+        'Example: {"side":"WAIT","reason":"Tasdiq yo‘q","strategies":{"ict":"WAIT","technical":"WAIT","classic":"WAIT","trendline":"WAIT","fibonacci":"WAIT","ob":"WAIT","snr":"WAIT"}}. '
+        "Evaluate each strategy independently. For ICT V6, approve only supplied candidate with HTF alignment, sweep, displacement, MSS, first FVG retest, premium/discount, quality_score >=84, valid SL and two opposite liquidity targets, CLEAR news. OTE/OB and Kill Zone are optional confluence; never approve WAIT. Otherwise WAIT. For Technical V3, approve only the supplied candidate with H4/H1 EMA50/200 aligned, closed M15 breakout, first M5 retest and RSI/ADX/ATR confirmation; otherwise WAIT. For Fibonacci Hybrid OTE, approve only the supplied BUY or SELL candidate with aligned H4/H1 structure, confirmed M15 BOS and impulse, OTE retest, OB or FVG overlap, liquidity sweep, first closed M5 confirmation, quality_score at least 84, valid structural SL/TP and CLEAR news. Otherwise WAIT. Never create a Fibonacci trade from a WAIT candidate. For Smart OB AI, approve only the supplied candidate with H4/H1 alignment, confirmed M15 BOS displacement OB, liquidity sweep, first M5 retest structure confirmation, score >=84, valid SL/TP and CLEAR news. FVG and OTE are confluence; never invent zones or approve WAIT. For Smart SNR AI, approve only the supplied candidate with aligned H4/H1, causal M15 support/resistance cluster, first M5 bounce or strong breakout retest (RBS/SBR), quality_score >=84, real opposing SNR targets, valid SL/TP and CLEAR news. Reject fake breaks and WAIT candidates. For Smart Classic AI, approve only the supplied candidate with aligned H4/H1 EMA50/200, M15 EMA20/50, RSI and ADX, first confirmed M5 EMA pullback or strong daily pivot breakout-retest, score >=84, actual pivot/SNR targets and CLEAR news. Chart patterns alone are not signals. Never approve WAIT. For trendline, confirm only the supplied strict-geometry candidate and its bounce or breakout-retest event; if absent or WAIT, return WAIT. Allowed choices: BUY, SELL, WAIT. Include a strategy_reasons object keyed by strategy with concise strategy-specific explanations. Choose WAIT if unclear. Never invent missing data.")
+    messages=[{"role":"system","content":system},{"role":"user","content":payload}]
+    def decision_model(mid):
+        slug=mid.removesuffix(":free").split("/")[-1]
+        return slug in ("gpt-6-luna-decisions","gemini-decision-1")
+    def parse(r,mid,billing):
+        body=r.json()
+        strategy_reasons={}
+        if decision_model(mid):
+            answers=body.get("answers",[])
+            sides={x.get("name"):x.get("choice") for x in answers if isinstance(x,dict) and x.get("type")=="choice"}
+            reason="Decisions API orqali oltita strategiya alohida baholandi."
+            overall=sides.get("overall","WAIT")
+        else:
+            message=body["choices"][0]["message"]
+            answer=message.get("content")
+            if isinstance(answer,list):
+                answer="".join(x.get("text","") for x in answer if isinstance(x,dict) and isinstance(x.get("text"),str))
+            if not isinstance(answer,str) or not answer.strip():raise ValueError("empty final content")
+            # Decode the JSON object even when a model adds a markdown fence or preface.
+            # Never derive a vote from hidden reasoning or incomplete text.
+            obj=None
+            decoder=json.JSONDecoder()
+            for pos,ch in enumerate(answer):
+                if ch!="{":continue
+                try:
+                    test,_=decoder.raw_decode(answer[pos:])
+                    if isinstance(test,dict) and isinstance(test.get("strategies"),dict):
+                        obj=test
+                        break
+                except (ValueError,TypeError):continue
+            if obj is None:raise ValueError("missing strategy JSON")
+            sides=obj["strategies"]
+            reasons=obj.get("strategy_reasons",{})
+            if isinstance(reasons,dict):strategy_reasons={k:v[:220] for k,v in reasons.items() if k in STRATEGIES and isinstance(v,str)}
+            reason=str(obj.get("reason",""))[:240]
+            overall=obj.get("side","WAIT")
+        def normalize(x):
+            return x.strip().upper() if isinstance(x,str) else ""
+        valid={k:normalize(sides.get(k)) for k in STRATEGIES if normalize(sides.get(k)) in ("BUY","SELL","WAIT")}
+        if not valid:raise ValueError("no valid strategy votes")
+        # Missing answers are never imputed as BUY, SELL or WAIT.
+        return {"label":mid,"model":mid,"side":normalize(overall) if normalize(overall) in ("BUY","SELL","WAIT") else "WAIT","reason":reason,"billing":billing,"strategies":valid,"strategy_reasons":strategy_reasons}
+    async def ask(mid):
+        try:
+            if decision_model(mid):
+                questions=[{"type":"choice","name":k,"instructions":"Assess "+(STRATEGIES.get(k) or "overall direction")+" using only the supplied data. Choose WAIT if the setup is unclear or invalid. This is a paper-trading review, not an order.","choices":[{"value":d} for d in ("BUY","SELL","WAIT")]} for k in list(STRATEGIES)+["overall"]]
+                r=await client.post(base+"/decisions",headers=headers,json={"model":mid,"input":payload,"questions":questions},timeout=25)
+            else:
+                request={"model":mid,"messages":messages,"max_tokens":2500 if ai_mode()=="MAX_POWER" else 1000 if ai_mode()=="ECO" else 1500}
+                deepseek=mid.removesuffix(":free").split("/")[-1]=="deepseek-v4.1-flash"
+                if deepseek:
+                    request.update(max_tokens=8192 if ai_mode()=="MAX_POWER" else 4096,reasoning_effort="high" if ai_mode()=="MAX_POWER" else "low")
+                r=await client.post(base+"/chat/completions",headers=headers,json=request,timeout=40 if deepseek else 25)
+            if r.status_code==200:
+                try:return parse(r,mid,"FREE")
+                except (ValueError,TypeError,KeyError,IndexError,AttributeError) as exc:
+                    COOLDOWN[mid]=time.time()+300
+                    return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"AI javobi: "+str(exc)[:100] if isinstance(exc,ValueError) and str(exc) in ("empty final content","missing strategy JSON","no valid strategy votes") else "AI javob formati mos emas","billing":"FREE"}
+            try:
+                error=r.json().get("error",{})
+                code=error.get("code","") if isinstance(error,dict) else ""
+            except ValueError:code=""
+            if code in FREE_EXHAUSTED:
+                COOLDOWN[mid]=time.time()+300
+                return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"Bepul limit tugadi","billing":"APPROVAL_REQUIRED","error_code":code}
+            COOLDOWN[mid]=time.time()+300
+            safe_code=code if isinstance(code,str) and len(code)<80 and all(c.isalnum() or c in "_-" for c in code) else ""
+            return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"API xatosi: "+str(r.status_code)+(" ("+safe_code+")" if safe_code else ""),"billing":"FREE","http_status":r.status_code}
+        except (httpx.HTTPError,ValueError,TypeError,KeyError,IndexError,AttributeError):
+            COOLDOWN[mid]=time.time()+300
+            return {"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"AI ulanishi yoki javob formati xatosi","billing":"FREE"}
+    pool=choose_models(state,strategies)
+    votes=[]
+    attempted=state.setdefault("model_attempts",{})
+    deadline=time.monotonic()+MODEL_SCAN_SECONDS
+    stop_reason=""
+    # Leave an independent-provider window even when Experiential is slow.
+    external_window=50 if pro_pilot.available_routes(external_vote_models()) else 0
+    exp_deadline=deadline-external_window
+    for i in range(0,len(pool),MODEL_BATCH):
+        if time.monotonic()+45>exp_deadline:
+            stop_reason="Experiential navbati; boshqa provayderlarga vaqt ajratildi"
+            break
+        q=await refresh_free_quota(client,force=True)
+        if not q["available"]:
+            stop_reason=q.get("error") or "Experiential qoldig‘i tasdiqlanmadi"
+            break
+        batch=pool[i:i+MODEL_BATCH]
+        while batch and q["remaining"]<quota_reserve(payload,system,batch):
+            batch=batch[:-1]
+        if not batch:
+            stop_reason="Experiential bepul token himoyasi"
+            break
+        for mid in batch:
+            prior=attempted.get(mid,{})
+            attempted[mid]={**prior,"time":time.time(),"status":"PENDING","attempts":prior.get("attempts",0)+1}
+        await asyncio.to_thread(persist,symbol)
+        results=await asyncio.gather(*(ask(m) for m in batch))
+        votes.extend(results)
+        for v in results:
+            rec=attempted[v["model"]]
+            rec.update(status="OK" if v.get("strategies") else v.get("billing") if v.get("billing")=="APPROVAL_REQUIRED" else "UNAVAILABLE",reason=v.get("reason",""),successes=rec.get("successes",0)+int(bool(v.get("strategies"))))
+        if any(v.get("billing")=="APPROVAL_REQUIRED" or v.get("http_status")==429 for v in results):
+            EXPLABS_RETRY_UNTIL=time.time()+300
+            stop_reason="Experiential limitiga yetildi; boshqa provayderlarga o‘tildi"
+            break
+        if len(batch)<min(MODEL_BATCH,len(pool)-i):break
+    state["model_coverage"]={"eligible":len(unique_free()),"available":len(pool),"attempted":len(votes),"answered":sum(bool(v.get("strategies")) for v in votes),"ever_attempted":sum(m in attempted for m in unique_free()),"ever_answered":sum(attempted.get(m,{}).get("successes",0)>0 for m in unique_free()),"note":stop_reason,"updated":utcnow().isoformat()}
+    # Healthy direct models first; use independent lanes in bounded parallel waves.
+    # Relays and generic routers remain Q&A-only; do not fabricate independent votes.
+    already_external={model_identity(v["model"]) for v in votes if v.get("strategies")}
+    tried=set()
+    async def ask_external(route):
+        pid=route["id"];mid=route["model"]
+        try:
+            raw=await asyncio.wait_for(pro_pilot.external_raw(client,pid,messages,max_tokens=1500),timeout=min(20,max(1,deadline-time.monotonic())))
+            if not raw:return None
+            response=httpx.Response(200,json={"choices":[{"message":{"content":raw["text"]}}]})
+            result=parse(response,mid,"FREE")
+        except asyncio.TimeoutError:return None
+        except Exception:
+            pro_pilot.RESULTS[pid]={"status":"OFFLINE","reason":"Invalid strategy response"}
+            pro_pilot.route_outcome(pid,False,format_error=True)
+            return None
+        result.update(provider=pid,label=route["label"]+" · "+mid)
+        return result
+    while time.monotonic()+3<deadline and len(tried)<8:
+        wave=[];lanes=set();identities=set()
+        for route in pro_pilot.available_routes(external_vote_models()):
+            pid=route["id"];identity=model_identity(route["model"]);lane=pro_pilot.provider_lane(pid)
+            if pid in tried or identity in already_external or identity in identities or lane in lanes:continue
+            wave.append(route);lanes.add(lane);identities.add(identity);tried.add(pid)
+            if len(wave)>=3 or len(tried)>=8:break
+        if not wave:break
+        for result in await asyncio.gather(*(ask_external(p) for p in wave)):
+            if result and model_identity(result["model"]) not in already_external:
+                votes.append(result);already_external.add(model_identity(result["model"]))
+    state["model_coverage"]["external_attempted"]=len(tried)
+    state["model_coverage"]["external_answered"]=sum(bool(v.get("provider")) for v in votes)
+    # Explicit owner-approved paid mode supplements free votes, or works alone.
+    if paid_approved() and time.monotonic()+30<deadline and (not AI_SETTINGS["free"] or not stop_reason):
+        global PAID_MODELS, PAID_DISCOVERED
+        try:
+            if not PAID_MODELS or time.time()-PAID_DISCOVERED>=900:
+                paid_catalog=await client.get(base+"/models",headers={"Authorization":"Bearer "+PAID_KEY},timeout=10)
+                paid_catalog.raise_for_status()
+                PAID_MODELS=[x["id"] for x in paid_catalog.json().get("data",[]) if isinstance(x,dict)
+                    and isinstance(x.get("id"),str) and not x["id"].endswith(":free") and text_model(x)
+                    and not decision_model(x["id"]) and isinstance(x.get("pricing"),dict)
+                    and all(isinstance(x["pricing"].get(k),(int,float)) for k in ("input_nano_usd_per_million_tokens","output_nano_usd_per_million_tokens"))]
+                PAID_DISCOVERED=time.time()
+            already={v["model"].removesuffix(":free").split("/")[-1] for v in votes if v.get("strategies")}
+            choices=sorted(set(PAID_MODELS).intersection(AI_SETTINGS.get("paid_ids",[])),key=lambda m:(attempted.get(m,{}).get("time",0),m))
+            paid_count=0
+            for mid in choices:
+                if not paid_approved() or time.monotonic()+45>deadline or paid_count>=2:break
+                if mid.split("/")[-1] in already or COOLDOWN.get(mid,0)>time.time():continue
+                prior=attempted.get(mid,{})
+                attempted[mid]={**prior,"time":time.time(),"status":"PENDING","attempts":prior.get("attempts",0)+1}
+                await asyncio.to_thread(persist,symbol)
+                paid_count+=1
+                response,why=await paid_fallback(client,mid,messages)
+                if response is None:
+                    result={"label":mid,"model":mid,"side":"UNAVAILABLE","reason":why,"billing":"PAID_BLOCKED"}
+                    COOLDOWN[mid]=time.time()+900
+                else:
+                    try:result=parse(response,mid,"PAID_AUTHORIZED")
+                    except Exception:result={"label":mid,"model":mid,"side":"UNAVAILABLE","reason":"Pullik AI javob formati mos emas","billing":"PAID_AUTHORIZED"}
+                votes.append(result)
+                rec=attempted[mid]
+                rec.update(status="OK" if result.get("strategies") else "UNAVAILABLE",reason=result.get("reason",""),successes=rec.get("successes",0)+int(bool(result.get("strategies"))))
+                if result.get("strategies"):already.add(mid.split("/")[-1])
+        except Exception:
+            state["model_coverage"]["note"]="Pullik katalog yoki xavfsizlik tekshiruvi bajarilmadi"
+    return votes
+
+def advance(bar, symbol):
+    STATE = STATES[symbol]
+    if analysis_enabled(symbol):advance_trials(STATE,bar,symbol)
+    t,o,h,l,c=bar
+    day=dt.datetime.fromtimestamp(t+300,dt.timezone.utc).date().isoformat()
+    if STATE["day"]!=day:
+        STATE.update(day=day,day_start=STATE["balance"],day_trades=0)
+    p=STATE["position"]
+    if p and t+300>p["entry_time"] and p.get("structural"):
+        for kind,price,fraction in structural_exit(p,bar):
+            cost=.30 if symbol=="XAU/USD" else (p["entry"]+price)*.001
+            pnl=((price-p["entry"])*(1 if p["side"]=="BUY" else -1)-cost)*p["units"]*fraction
+            STATE["balance"]=round(STATE["balance"]+pnl,2)
+            p["realized_pnl"]=round(p.get("realized_pnl",0)+pnl,2)
+            entry(STATE,kind,side=p["side"],price=price,pnl=round(pnl,2) if kind=="TP1" else p["realized_pnl"],strategies=p["strategies"],timeframes=p["timeframes"],candle_time=t,entry_time=p["entry_time"],structural=True,partial_pnl=round(pnl,2))
+            if kind=="TP1":p["partial_done"]=True
+            else:STATE["position"]=None
+    elif p and t+300>p["entry_time"]:
+        buy=p["side"]=="BUY"
+        hit_sl=l<=p["sl"] if buy else h>=p["sl"]
+        hit_tp=h>=p["tp"] if buy else l<=p["tp"]
+        if hit_sl or hit_tp:
+            # Stop wins an ambiguous bar; adverse opening gaps are included.
+            price=(min(o,p["sl"]) if buy else max(o,p["sl"])) if hit_sl else p["tp"]
+            cost = 0.30 if symbol == "XAU/USD" else (p["entry"]+price)*0.001
+            pnl=((price-p["entry"])*(1 if buy else -1)-cost)*p["units"]
+            STATE["balance"]=round(STATE["balance"]+pnl,2)
+            entry(STATE,"SL" if hit_sl else "TP",side=p["side"],price=price,pnl=round(pnl,2),strategies=p.get("strategies",[]),timeframes=p.get("timeframes",{}),candle_time=t,entry_time=p["entry_time"])
+            STATE["position"]=None
+    pending=STATE["pending"]
+    if pending and t+300>pending["after"]:
+        STATE["pending"]=None
+        if not auto_allowed(pending.get("strategies",[])):
+            entry(STATE,"CANCEL",reason="AutoTrade o‘chirilgan")
+        elif time.time()-(t+300)>600 or t+300-pending["after"]>900:
+            entry(STATE,"CANCEL",reason="Entry expired")
+        elif not STATE["position"] and STATE["balance"]>0 and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98 and not STATE["halted"] and auto_allowed(pending.get("strategies",[])):
+            structural=pending.get("structural_levels")
+            if structural:
+                plan=structural_plan(pending["side"],structural,c,bar)
+                if not plan or (any(k in pending.get("strategies",[]) for k in ("ict","fibonacci","ob","snr","classic")) and ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"])["status"]!="CLEAR"):
+                    entry(STATE,"CANCEL",reason="Structural entry expired or news blocked")
+                    STATE["last_bar"]=t;return
+                d=plan["risk"]
+            else:d=max(pending["atr"]*1.5,0.50 if symbol == "XAU/USD" else c*0.001)
+            cost=0.30 if symbol == "XAU/USD" else (2*c+d)*0.001
+            qty=min(STATE["balance"]*.005/(d+cost),STATE["balance"]/c)
+            if not math.isfinite(qty) or round(qty,6)<=0:
+                entry(STATE,"CANCEL",reason="Invalid paper quantity");STATE["last_bar"]=t;return
+            buy=pending["side"]=="BUY"
+            STATE["position"]={"side":pending["side"],"entry":c,"sl":round(c-d if buy else c+d,3),"tp":round(c+d*1.5 if buy else c-d*1.5,3),"units":round(qty,6),"entry_time":t+300,"strategies":pending.get("strategies",[]),"timeframes":pending.get("timeframes",{})}
+            if structural:STATE["position"].update(plan,structural=True)
+            STATE["day_trades"]+=1
+            entry(STATE,"OPEN",**STATE["position"])
+    STATE["last_bar"]=t
+
+async def tick(symbol):
+    global STORE_OK,BTC_SOURCE
+    STATE = STATES[symbol]
+    if symbol=="BTC/USD" and STATE.get("market_source")=="Coinbase BTC-USD spot":BTC_SOURCE="coinbase"
+    async with LOCK:
+        if not READY or not STORE_OK or STATE["halted"]:
+            return
+        paused=not analysis_enabled(symbol)
+        if paused and not STATE.get("position"):return
+        poll_seconds=60 if "M1" in configured_timeframes(STATE).values() else 300
+        bucket=int(time.time())//poll_seconds
+        if STATE["last_poll"]==bucket:
+            return
+        STATE["last_poll"]=bucket
+        try:
+            async with httpx.AsyncClient(timeout=25) as client:
+                base_bucket=int(time.time())//300
+                cached=BASE_CACHE.get(symbol)
+                if cached and cached[0]==base_bucket:rows=cached[1]
+                else:
+                    # Reuse the display history request if it has a genuinely recent official M5 close.
+                    shared=TF_CACHE.get((symbol,"M5",2400 if symbol=="XAU/USD" else 2000))
+                    if shared and not (symbol=="BTC/USD" and BTC_SOURCE=="coinbase") and time.time()-shared[2]<300 and len(shared[1])>=100:rows=shared[1]
+                    else:rows=await candles(client,symbol)
+                    BASE_CACHE[symbol]=(base_bucket,rows)
+                STATE["market_source"]="Coinbase BTC-USD spot" if symbol=="BTC/USD" and BTC_SOURCE=="coinbase" else "Twelve Data"
+                if paused:
+                    # Preserve risk management for already open paper positions; no new analyses or entries.
+                    if (symbol!="XAU/USD" or gold_session_open(time.time())) and time.time()-(rows[-1][0]+300)<=600:
+                        last=STATE["last_bar"]
+                        for b in ([b for b in rows if b[0]>last] if last else [rows[-1]]):
+                            if last and b[0]-last!=300 and STATE.get("position"):
+                                STATE["halted"]=True;entry(STATE,"HALT",reason="Market candle gap while analysis OFF");break
+                            advance(b,symbol);last=b[0]
+                    STATE["chart"]=[[b[0],b[4]] for b in rows[-100:]]
+                    STATE["note"]="Analysis OFF · faqat ochiq virtual pozitsiya nazorati"
+                    await asyncio.to_thread(persist,symbol)
+                    return
+                if symbol=="XAU/USD" and not gold_session_open(time.time()):
+                    # Closed market is normal: never score weekend placeholder candles,
+                    # evaluate entries, or spend AI tokens during the scheduled break.
+                    cfg=configured_timeframes(STATE)
+                    cache=STATE.get("strategy_chart_feed",{})
+                    if trendline_history_due(symbol,STATE,cfg["trendline"]) or STATE.get("chart_stale_base")!=rows[-1][0] or any(not cache.get(f,{}).get("bars") for f in cfg.values()) or not STATE.get("technical_views") or not RESEARCH_RESULTS.get(symbol) or symbol not in DISPLAY_CANDLE_CACHE:
+                        closed_tf,closed_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
+                        save_strategy_chart_feed(STATE,closed_tf,closed_ends,cfg)
+                        trend_feed=await refresh_trendline_history(client,symbol,STATE,closed_tf,closed_ends,cfg)
+                        STATE["strategies"]=historical_strategies(closed_tf,closed_ends,cfg,symbol,trend_feed)
+                        update_technical_views(STATE,closed_tf,closed_ends)
+                        schedule_research(symbol,closed_tf,cfg)
+                        STATE["chart_stale_base"]=rows[-1][0]
+                    STATE["chart"]=[[b[0],b[4]] for b in rows[-100:]]
+                    STATE["signal"]="WAIT"
+                    STATE["votes"]=[]
+                    STATE["pending"]=None
+                    for setup in STATE.get("strategies",{}).values():
+                        setup["signal"]="WAIT";setup["candidate"]="WAIT";setup["ai_confirmations"]=0;setup["ai_votes"]=[]
+                    STATE["note"]="XAU/USD bozori yopiq · oxirgi haqiqiy sessiya shamlari"
+                    STATE["updated"]=utcnow().isoformat()
+                    await asyncio.to_thread(persist,symbol)
+                    return
+                if time.time()-(rows[-1][0]+300)>600:
+                    # Keep weekend/closed-market charts available without allowing stale execution.
+                    cfg=configured_timeframes(STATE)
+                    cached_feed=STATE.get("strategy_chart_feed",{})
+                    if trendline_history_due(symbol,STATE,cfg["trendline"]) or STATE.get("chart_stale_base")!=rows[-1][0] or any(f not in cached_feed for f in cfg.values()) or symbol not in DISPLAY_CANDLE_CACHE:
+                        stale_tf,stale_ends=await timeframe_data(client,symbol,rows,set(cfg.values())|{"M30","H4","D1"})
+                        save_strategy_chart_feed(STATE,stale_tf,stale_ends,cfg)
+                        trend_feed=await refresh_trendline_history(client,symbol,STATE,stale_tf,stale_ends,cfg)
+                        STATE["strategies"]=historical_strategies(stale_tf,stale_ends,cfg,symbol,trend_feed)
+                        update_technical_views(STATE,stale_tf,stale_ends)
+                        schedule_research(symbol,stale_tf,cfg)
+                        STATE["chart_stale_base"]=rows[-1][0]
+                    raise ValueError("No fresh closed market candle")
+                last=STATE["last_bar"]
+                new=[b for b in rows if b[0]>last] if last else [rows[-1]]
+                for b in new:
+                    if last and b[0]-last!=300 and (STATE["position"] or STATE["pending"]):
+                        STATE["halted"]=True
+                        STATE["note"]="Market candle gap: paper execution halted for review"
+                        entry(STATE,"HALT",reason=STATE["note"])
+                        break
+                    advance(b,symbol)
+                    last=b[0]
+                STATE["chart"]=[[b[0],b[4]] for b in rows[-100:]]
+                if STATE["halted"]:
+                    await asyncio.to_thread(persist,symbol)
+                    return
+                configured=configured_timeframes(STATE)
+                frames=set(configured.values())
+                # PRO uses its own selected timeframe; ICT alone uses M30 and M5.
+                tf,ends=await timeframe_data(client,symbol,rows,frames|{"M30","H4","D1","M1"})
+                save_strategy_chart_feed(STATE,tf,ends,configured)
+                trend_feed=await refresh_trendline_history(client,symbol,STATE,tf,ends,configured)
+                update_technical_views(STATE,tf,ends)
+                schedule_research(symbol,tf,configured)
+                fs={k:features(v) for k,v in tf.items() if len(v)>=24}
+                STATE["features"]=fs
+                previous=STATE.get("strategies",{})
+                strategies={}
+                due={}
+                scans=STATE.setdefault("strategy_scans",{})
+                now=time.time()
+                changed=STATE.get("engine_version")!=ENGINE_VERSION
+                for key,frame in configured.items():
+                    prior=previous.get(key,{})
+                    long_history=key=="trendline" and trend_feed.get("frame")==frame and bool(trend_feed.get("bars"))
+                    source_tf,source_ends=({frame:trend_feed["bars"]},{frame:trend_feed["close"]}) if long_history else (tf,ends)
+                    # Never reissue an already scanned signal just because older history arrived.
+                    setup=prior if key=="trendline" and prior.get("engine")==LIVE_TRENDLINE_VERSION and prior.get("timeframe")==frame and prior.get("candle_close")==source_ends.get(frame) else strategy_snapshot(key,frame,source_tf,source_ends,symbol)
+                    if (frame not in fs and not long_history) or frame not in source_ends:
+                        strategies[key]=setup;continue
+                    close_ts=source_ends[frame]
+                    # M1 is sampled on the shared five-minute worker; longer frames
+                    # have a conservative freshness window. No unclosed candles.
+                    age=now-close_ts
+                    fresh=0<=age<max(600,min(TIMEFRAMES[frame][1],7200))
+                    old=previous.get(key,{})
+                    is_new=scans.get(key,{}).get("close")!=close_ts or scans.get(key,{}).get("frame")!=frame or old.get("engine")!=live_engine_for(key)
+                    if fresh and (is_new or changed):
+                        due[key]=setup
+                        scans[key]={"frame":frame,"close":close_ts}
+                    elif fresh and old.get("timeframe")==frame and old.get("candle_close")==close_ts and (key not in ("ict","fibonacci","ob","snr","classic") or setup.get("news",{}).get("status")=="CLEAR"):
+                        setup=old
+                    else:
+                        setup["signal"]="WAIT";setup["reason"]="Yangi yopilgan "+frame+" sham kutilmoqda"
+                    strategies[key]=setup
+                STATE["strategies"]=strategies
+                STATE["engine_version"]=ENGINE_VERSION
+                STATE["signal"]="WAIT"
+                if due:
+                    q=await refresh_free_quota(client) if AI_SETTINGS["free"] else dict(FREE_QUOTA)
+                    mode=ai_mode()
+                    actionable={k:v for k,v in due.items() if v["candidate"] in ("BUY","SELL")}
+                    # SMART/ECO skip WAIT; MAX reviews WAIT only while quota is healthy.
+                    selected=due if mode=="MAX_POWER" and not quota_high(q) else actionable
+                    if quota_high(q) and not pro_pilot.available_routes(external_vote_models()):
+                        # Reserve final 10% only when no external free route is currently usable.
+                        counts={d:sum(v["candidate"]==d for v in actionable.values()) for d in ("BUY","SELL")}
+                        selected={k:v for k,v in actionable.items() if counts[v["candidate"]]>=2}
+                    if not selected:
+                        for key,setup in due.items():
+                            setup["reason"]+=" | AI so‘rovi tejaldi"
+                            setup.update(strategy_consensus(key,setup["candidate"],[],len(enabled_model_ids())))
+                        STATE["votes"]=[]
+                        STATE["note"]="SMART AI: WAIT yoki ustuvorlik sharti; AI token sarflanmadi"
+                        STATE["updated"]=utcnow().isoformat()
+                        await asyncio.to_thread(persist,symbol)
+                        return
+                    due=selected
+                    STATE["note"]="Tanlangan timeframe bo‘yicha AI tahlili"
+                    await asyncio.to_thread(persist,symbol)
+                    # Include only the newly due setups in the actionable vote set.
+                    payload_set={k:due.get(k,{"candidate":"WAIT","timeframe":configured[k],"reason":"Not due; ignore"}) for k in STRATEGIES}
+                    vote_fs=dict(fs)
+                    if "trendline" in due and trend_feed.get("bars"):
+                        # Separate context for the selected trendline timeframe;
+                        # do not change another strategy's underlying features.
+                        payload_set["trendline"]["trendline_market_features"]=features(trend_feed["bars"])
+                        if configured["trendline"] not in vote_fs:vote_fs[configured["trendline"]]=payload_set["trendline"]["trendline_market_features"]
+                    votes=await ai_votes(client,vote_fs,"WAIT",symbol,payload_set) if AI_SETTINGS["free"] or paid_approved() else []
+                    STATE["votes"]=votes
+                    remember_ai_snapshot(STATE,votes,utcnow().isoformat(),{k:configured[k] for k in due})
+                    approved=[]
+                    total=len(enabled_model_ids())
+                    for key,setup in due.items():
+                        side=setup["candidate"]
+                        panel=selected_votes(STATE,key,votes)
+                        replies=[v.get("strategies",{}).get(key) for v in panel]
+                        setup.update(strategy_consensus(key,side,replies,total))
+                        setup["all_votes"]={d:sum(x==d for x in replies) for d in ("BUY","SELL","WAIT")}
+                        if key in ("ict","fibonacci","ob","snr","classic") and ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"])["status"]!="CLEAR":
+                            setup["ai_approved"]=False;setup["reason"]+=" · News filter blocked after AI review"
+                        if setup["ai_approved"]:
+                            setup["signal"]=side;approved.append(key)
+                        setup["ai_votes"]=[{"label":v["label"],"side":v.get("strategies",{}).get(key,"UNAVAILABLE"),"selected":any(z["model"]==v.get("model") for z in panel),"reason":v.get("strategy_reasons",{}).get(key,"")} for v in votes]
+                        setup["ai_analyzed_at"]=utcnow().isoformat()
+                        remember_strategy_signal(STATE,key,setup)
+                        if any(x["side"] in ("BUY","SELL","WAIT") for x in setup["ai_votes"]):
+                            STATE.setdefault("strategy_ai_history",{})[key]={"timeframe":configured[key],"updated":setup["ai_analyzed_at"],"candle_close":setup["candle_close"],"votes":setup["ai_votes"],"all_votes":setup["all_votes"],"candidate":setup["candidate"]}
+                    record_trials(STATE,due,votes,0,int(time.time()))
+                    directions={strategies[k]["signal"] for k in approved}
+                    signal=next(iter(directions)) if len(directions)==1 else "WAIT"
+                    STATE["signal"]=signal
+                    STATE["note"]="AI tasdig‘i: "+", ".join(STRATEGIES[k]+" "+configured[k] for k in approved) if approved else "WAIT: tanlangan timeframe shartlari yoki AI tasdig‘i yetarli emas"
+                    if len(directions)>1:STATE["note"]+=" | Qarama-qarshi signal bloklandi"
+                    chosen_frames={k:configured[k] for k in approved}
+                    entry(STATE,"SIGNAL",side=signal,reason=STATE["note"],strategies=approved,timeframes=chosen_frames)
+                    auto_keys=[k for k in approved if AUTO_SETTINGS["strategies"].get(k,False)]
+                    auto_directions={strategies[k]["signal"] for k in auto_keys}
+                    if auto_allowed(auto_keys) and not changed and len(auto_directions)==1 and not STATE["position"] and not STATE["pending"] and STATE["day_trades"]<3 and STATE["balance"]>STATE["day_start"]*.98:
+                        auto_signal=next(iter(auto_directions))
+                        # Pick one structural plan; never combine incompatible SL/TP plans or attribute fills to unrelated strategies.
+                        structural_key=next((k for k in ("technical","ict","fibonacci","ob","snr","classic") if k in auto_keys),None)
+                        if structural_key:auto_keys=[structural_key]
+                        STATE["pending"]={"side":auto_signal,"atr":max(strategies[k]["atr"] for k in auto_keys),"after":int(time.time()),"strategies":auto_keys,"timeframes":{k:configured[k] for k in auto_keys}}
+                        if structural_key:STATE["pending"]["structural_levels"]={k:strategies[structural_key]["levels"].get(k) for k in ("sl","tp1","tp2")}
+                elif not any(v.get("signal")!="WAIT" for v in strategies.values()):
+                    STATE["note"]="Tanlangan timeframe bo‘yicha yangi yopilgan sham kutilmoqda"
+                STATE["updated"]=utcnow().isoformat()
+            await asyncio.to_thread(persist,symbol)
+        except Exception as exc:
+            print("MARKET_WORKER "+symbol+" "+type(exc).__name__,flush=True)
+            STATE["signal"]="WAIT"
+            STATE["note"]=("XAU/USD bozori yopiq · tarixiy API limitda" if symbol=="XAU/USD" and not gold_session_open(time.time()) else "Market data / AI: "+("Twelve Data limit · cooldown" if time.monotonic()<MARKET_RETRY_UNTIL and (symbol!="BTC/USD" or BTC_SOURCE!="coinbase") else type(exc).__name__))
+            STATE["updated"]=utcnow().isoformat()
+            STATE["votes"]=[]
+            for setup in STATE.get("strategies",{}).values():
+                setup["signal"]="WAIT"
+                setup["ai_confirmations"]=0
+                setup["ai_votes"]=[]
+            STATE["pending"]=None
+            try:
+                await asyncio.to_thread(persist,symbol)
+            except Exception:
+                STORE_OK=False
+
+def claim_explabs_probe(nonce):
+    # An explicitly requested test runs at most once per nonce, even after restart.
+    with psycopg.connect(db_url(),connect_timeout=8) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS signalx_explabs_probe_once (nonce text PRIMARY KEY)")
+        return conn.execute("INSERT INTO signalx_explabs_probe_once (nonce) VALUES (%s) ON CONFLICT DO NOTHING RETURNING nonce",(nonce,)).fetchone() is not None
+
+def explabs_probe_model():
+    preferred=("gpt-6-luna","deepseek-v4.1-flash","clef")
+    free=unique_free()
+    return next((m for slug in preferred for m in free if m.removesuffix(":free").split("/")[-1]==slug),None)
+
+async def run_explabs_probe_once():
+    nonce=os.getenv("EXPLABS_PROBE_NONCE","").strip()
+    if not nonce or len(nonce)>64:return
+    def report(status,**fields):
+        # Never log keys, response bodies, prompts, or arbitrary upstream text.
+        print("EXPLABS_PROBE "+json.dumps({"status":status,**fields},ensure_ascii=True),flush=True)
+    try:
+        if not STORE_OK or not await asyncio.to_thread(claim_explabs_probe,nonce):return
+        if not EXPLABS or not AI_SETTINGS["free"]:
+            report("BLOCKED",reason="missing_key_or_free_disabled");return
+        async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
+            await refresh_catalog(client,force=True)
+            model=explabs_probe_model()
+            q=await refresh_free_quota(client,force=True)
+            if not model or not q.get("available") or q.get("remaining",0)<8192:
+                report("BLOCKED",reason="free_model_or_quota_unverified",quota_available=bool(q.get("available")));return
+            r=await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers={"Authorization":"Bearer "+EXPLABS},json={"model":model,"messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":32},timeout=15)
+            if r.status_code==200:
+                body=r.json()
+                answer=body["choices"][0]["message"]["content"]
+                report("ONLINE" if isinstance(answer,str) and answer.strip() else "EMPTY",model=model,http_status=200,remaining_before=q["remaining"])
+            else:
+                code=""
+                try:
+                    raw=r.json().get("error",{}).get("code","")
+                    if isinstance(raw,str) and len(raw)<80 and all(c.isalnum() or c in "_-" for c in raw):code=raw
+                except Exception:pass
+                COOLDOWN[model]=time.time()+300
+                report("LIMITED" if r.status_code==429 else "OFFLINE",model=model,http_status=r.status_code,error_code=code,remaining_before=q["remaining"])
+    except Exception as exc:
+        report("ERROR",reason=type(exc).__name__)
+
+async def run_external_probe_once():
+    nonce=os.getenv("EXTERNAL_PROBE_NONCE","").strip()
+    pid=os.getenv("EXTERNAL_PROBE_PROVIDER","").strip()
+    if not nonce or len(nonce)>64 or pid not in pro_pilot.SUPPORTED:return
+    def report(status,**fields):
+        print("EXTERNAL_PROBE "+json.dumps({"provider":pid,"status":status,**fields},ensure_ascii=True),flush=True)
+    try:
+        if not STORE_OK or not await asyncio.to_thread(claim_explabs_probe,"external:"+nonce):return
+        row=next((p for p in pro_pilot.providers() if p["id"]==pid),None)
+        if not AI_SETTINGS["free"] or not row or not row["enabled"]:
+            report("BLOCKED",reason="free_policy_or_disabled");return
+        block=pro_pilot.route_block(pid)
+        if block:
+            report("BLOCKED",reason=block);return
+        async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
+            raw=await pro_pilot.external_raw(client,pid,[{"role":"user","content":"Reply with OK only."}],max_tokens=256)
+        result=pro_pilot.RESULTS.get(pid,{})
+        result={"model":raw["model"] if raw else result.get("model") or row["model"],"status":"ONLINE" if raw else result.get("status","UNAVAILABLE"),"http_status":200 if raw else result.get("http_status"),"reason":result.get("reason"),"checked_at":utcnow().isoformat()}
+        pro_pilot.PROBE_HISTORY[pid]=result
+        if pid in pro_pilot.RESULTS:pro_pilot.RESULTS[pid].update(checked_at=result["checked_at"])
+        try:await asyncio.to_thread(persist_probe_result,pid,result["model"],result)
+        except Exception:pass
+        report(result["status"],model=result["model"],http_status=result["http_status"],reason=result["reason"])
+    except Exception as exc:
+        report("ERROR",reason=type(exc).__name__)
+
+def init_probe_history():
+    with psycopg.connect(db_url(),connect_timeout=5) as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS signalx_model_probe_history
+          (provider text NOT NULL,model text NOT NULL,result jsonb NOT NULL,PRIMARY KEY(provider,model))""")
+        rows=conn.execute("SELECT provider,model,result FROM signalx_model_probe_history").fetchall()
+    for provider,model,result in rows:
+        if provider=="experiential":EXPLABS_PROBE_HISTORY[model]=result
+        else:
+            old=pro_pilot.PROBE_HISTORY.get(provider,{})
+            if result.get("checked_at","")>=old.get("checked_at",""):pro_pilot.PROBE_HISTORY[provider]=result
+
+def persist_probe_result(provider,model,result):
+    with psycopg.connect(db_url(),connect_timeout=4) as conn:
+        conn.execute("""INSERT INTO signalx_model_probe_history(provider,model,result) VALUES (%s,%s,%s::jsonb)
+          ON CONFLICT(provider,model) DO UPDATE SET result=excluded.result""",(provider,model,json.dumps(result,ensure_ascii=True)))
+
+async def run_all_free_probes_once():
+    global EXPLABS_RETRY_UNTIL
+    nonce=os.getenv("ALL_FREE_PROBE_NONCE","").strip()
+    if not nonce or len(nonce)>64:return
+    if not STORE_OK or not AI_SETTINGS["free"]:
+        print("BATCH_MODEL_PROBE blocked: database or free AI disabled",flush=True);return
+    try:
+        if not await asyncio.to_thread(claim_explabs_probe,"batch:"+nonce):return
+    except Exception as exc:
+        print("BATCH_MODEL_PROBE claim error "+type(exc).__name__,flush=True);return
+    pro_pilot.set_all(True)
+    deadline=time.monotonic()+180
+    async def report(provider,model,status,http_status=None,reason=None):
+        result={"model":model,"status":status,"http_status":http_status,"reason":reason,"checked_at":utcnow().isoformat()}
+        print("BATCH_MODEL_PROBE "+json.dumps({"provider":provider,**result},ensure_ascii=True),flush=True)
+        if provider=="experiential":EXPLABS_PROBE_HISTORY[model]=result
+        else:
+            pro_pilot.PROBE_HISTORY[provider]=result
+            if provider in pro_pilot.RESULTS:pro_pilot.RESULTS[provider].update(checked_at=result["checked_at"])
+        try:await asyncio.to_thread(persist_probe_result,provider,model,result)
+        except Exception:pass
+    async def external_lane(rows):
+        async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
+            for row in rows:
+                pid=row["id"];model=row["model"]
+                wait=max(0,pro_pilot.NEXT_CALL.get(pro_pilot.provider_lane(pid),0)-time.monotonic())
+                if wait and wait<=16 and time.monotonic()+wait<deadline:await asyncio.sleep(wait+.1)
+                block=pro_pilot.route_block(pid)
+                if block or time.monotonic()+2>=deadline:
+                    await report(pid,model,"NOT_TESTED",reason=block or "BATCH_DEADLINE");continue
+                try:
+                    raw=await asyncio.wait_for(pro_pilot.external_raw(client,pid,[{"role":"user","content":"Reply with OK only."}],max_tokens=512),timeout=min(25,max(1,deadline-time.monotonic())))
+                    result=pro_pilot.RESULTS.get(pid,{})
+                    await report(pid,model,"ONLINE" if raw else result.get("status","UNAVAILABLE"),200 if raw else result.get("http_status"),None if raw else result.get("reason"))
+                except asyncio.TimeoutError:await report(pid,model,"OFFLINE",reason="TIMEOUT")
+                except Exception as exc:await report(pid,model,"ERROR",reason=type(exc).__name__)
+    async def experiential_models():
+        global EXPLABS_RETRY_UNTIL
+        if not EXPLABS:return
+        async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
+            await refresh_catalog(client,force=True)
+            models=unique_free()
+            print("BATCH_MODEL_CATALOG "+json.dumps({"provider":"experiential","count":len(models),"models":models},ensure_ascii=True),flush=True)
+            stopped=None
+            for i,model in enumerate(models):
+                if stopped or time.monotonic()+12>=deadline:
+                    await report("experiential",model,"NOT_TESTED",reason=stopped or "BATCH_DEADLINE");continue
+                if i:await asyncio.sleep(7)
+                q=await refresh_free_quota(client,force=True)
+                if not q.get("available") or q.get("remaining",0)<8192:
+                    stopped="FREE_QUOTA_UNVERIFIED_OR_LOW"
+                    await report("experiential",model,"NOT_TESTED",reason=stopped);continue
+                if EXPLABS_RETRY_UNTIL>time.time():
+                    stopped="PROVIDER_COOLDOWN"
+                    await report("experiential",model,"NOT_TESTED",reason=stopped);continue
+                try:
+                    decision=model.removesuffix(":free").split("/")[-1] in ("gpt-6-luna-decisions","gemini-decision-1")
+                    url="https://api.experientiallabs.ai/v1/"
+                    if decision:
+                        request={"model":model,"input":"Choose OK for this connection test.","questions":[{"type":"choice","name":"check","instructions":"Choose OK.","choices":[{"value":"OK"},{"value":"WAIT"}]}]}
+                        url+="decisions"
+                    else:
+                        request={"model":model,"messages":[{"role":"user","content":"Reply with OK only."}],"max_tokens":1024}
+                        url+="chat/completions"
+                    resp=await client.post(url,headers={"Authorization":"Bearer "+EXPLABS},json=request,timeout=15)
+                    code=resp.status_code
+                    if code==200:
+                        body=resp.json()
+                        answer=body.get("answers",[]) if decision else body["choices"][0]["message"].get("content")
+                        valid=bool(answer) if decision else isinstance(answer,str) and bool(answer.strip())
+                        await report("experiential",model,"ONLINE" if valid else "EMPTY",200)
+                        if not valid:COOLDOWN[model]=time.time()+120
+                    else:
+                        reason=None
+                        try:
+                            raw=resp.json().get("error",{}).get("code")
+                            if isinstance(raw,str) and len(raw)<80 and all(c.isalnum() or c in "_-" for c in raw):reason=raw
+                        except Exception:pass
+                        COOLDOWN[model]=time.time()+300
+                        await report("experiential",model,"LIMITED" if code==429 else "OFFLINE",code,reason)
+                        if code in (401,403,429) or reason in FREE_EXHAUSTED:
+                            EXPLABS_RETRY_UNTIL=time.time()+300
+                            stopped="PROVIDER_LIMIT_OR_AUTH"
+                except Exception as exc:
+                    COOLDOWN[model]=time.time()+120
+                    await report("experiential",model,"ERROR",reason=type(exc).__name__)
+    rows=pro_pilot.providers()
+    groups=[] if os.getenv("ALL_FREE_PROBE_SCOPE","").strip()=="experiential" else pro_pilot.probe_groups(rows)
+    print("BATCH_MODEL_START "+json.dumps({"external_count":sum(map(len,groups)),"nonce":nonce}),flush=True)
+    results=await asyncio.gather(experiential_models(),*(external_lane(group) for group in groups),return_exceptions=True)
+    for result in results:
+        if isinstance(result,BaseException):print("BATCH_MODEL_ERROR "+type(result).__name__,flush=True)
+    print("BATCH_MODEL_END "+nonce,flush=True)
+
+async def worker():
+    async with LOCK:
+        if any(analysis_controls().values()):
+            await run_explabs_probe_once()
+            await run_external_probe_once()
+            await run_all_free_probes_once()
+    while True:
+        if EXPLABS:
+            async with httpx.AsyncClient(timeout=15) as client:
+                await refresh_catalog(client)
+        if READY and STORE_OK:
+            if time.time()-ICT_NEWS_CACHE["attempt"]>=900:
+                async with httpx.AsyncClient(timeout=7) as client:await ict_news_refresh(client)
+            for symbol in SYMBOLS:
+                await tick(symbol)
+        if EXPLABS:
+            async with httpx.AsyncClient(timeout=12) as client:
+                await refresh_free_quota(client)
+        await asyncio.sleep(10)
+
+# Display-only stream. Never enters STATE, signal analysis or paper execution.
+LIVE_QUOTES={}
+LIVE_MINUTES={s:{} for s in SYMBOLS}
+LIVE_STATUS={s:"CONNECTING" for s in SYMBOLS}
+LIVE_METRICS={s:{} for s in SYMBOLS}
+
+def observe_live_tick(symbol,quote,now):
+    # Observe accepted provider ticks only; diagnostics never modify the feed.
+    m=LIVE_METRICS[symbol];t=quote["timestamp"];p=quote["price"]
+    old_t=m.get("last_timestamp");old_p=m.get("last_price")
+    m["accepted"]=m.get("accepted",0)+1
+    age=max(0,now-t)
+    if age<=30:m["fresh"]=m.get("fresh",0)+1
+    else:m["stale"]=m.get("stale",0)+1
+    if old_t is None or t>old_t:
+        m["advances"]=m.get("advances",0)+1
+        if old_t is not None:m["max_gap"]=max(m.get("max_gap",0),t-old_t)
+    if old_p is not None and p!=old_p:m["price_changes"]=m.get("price_changes",0)+1
+    m["last_timestamp"]=t;m["last_price"]=p
+
+def live_health_window(now,elapsed):
+    result={}
+    for symbol,m in LIVE_METRICS.items():
+        q=LIVE_QUOTES.get(symbol)
+        age=round(max(0,now-q["timestamp"]),2) if q else None
+        state=live_feed_status(symbol,q,now)
+        result[symbol]={"status":state,"window_seconds":round(elapsed,1),
+            "accepted_ticks":m.get("accepted",0),"fresh_ticks":m.get("fresh",0),
+            "stale_ticks":m.get("stale",0),"timestamp_advances":m.get("advances",0),
+            "price_changes":m.get("price_changes",0),"last_tick_age_seconds":age,
+            "max_provider_gap_seconds":m.get("max_gap",0),
+            "last_tick_timestamp":q["timestamp"] if q else None,
+            "arrival_age_seconds":round(max(0,now-q.get("received_at",q["timestamp"])),2) if q else None,
+            "minute_precision":bool(q and q.get("minute_precision"))}
+        for key in ("accepted","fresh","stale","advances","price_changes","max_gap"):m[key]=0
+    return result
+
+async def live_health_worker():
+    previous=time.monotonic()
+    while True:
+        await asyncio.sleep(30)
+        current=time.monotonic()
+        print("LIVE_CHART_HEALTH "+json.dumps(live_health_window(time.time(),current-previous),separators=(",",":")),flush=True)
+        previous=current
+
+def record_live_tick(event,now):
+    if event.get("event")!="price":return False
+    symbol=event.get("symbol")
+    if symbol not in LIVE_MINUTES:return False
+    try:t=int(event["timestamp"]);p=float(event["price"])
+    except (ValueError,KeyError,TypeError,OverflowError):return False
+    if not math.isfinite(p) or p<=0 or t>now+5 or t<now-86400:return False
+    if symbol=="XAU/USD" and not gold_session_open(t):return False
+    prev=LIVE_QUOTES.get(symbol)
+    if prev and t<prev["timestamp"]:return False
+    # The provider sometimes emits different prices at the same minute
+    # timestamp. Preserve that timestamp; never replace it with server time.
+    changed=not prev or t>prev["timestamp"] or p!=prev["price"]
+    minute_evidence=t%60==0 and bool(prev) and prev["timestamp"]%60==0 and (
+        (t==prev["timestamp"] and p!=prev["price"]) or
+        (prev.get("minute_precision",False) and (t==prev["timestamp"] or t-prev["timestamp"]==60)))
+    LIVE_QUOTES[symbol]={"price":p,"timestamp":t,"received_at":now,
+        "last_change_at":now if changed else prev.get("last_change_at",now),
+        "minute_precision":minute_evidence}
+    LIVE_STATUS[symbol]="STREAMING"
+    minute=t//60*60;bins=LIVE_MINUTES[symbol]
+    if minute in bins:
+        b=bins[minute];b[2]=max(b[2],p);b[3]=min(b[3],p);b[4]=p
+    else:bins[minute]=[minute,p,p,p,p]
+    for k in list(bins):
+        if k<minute-172800:del bins[k]
+    return True
+
+def live_feed_status(symbol,q,now):
+    state=LIVE_STATUS.get(symbol,"CONNECTING")
+    if symbol=="XAU/USD" and not gold_session_open(now):return "MARKET_CLOSED"
+    if state!="STREAMING" or not q:return state
+    age=max(0,now-q["timestamp"])
+    arrival_age=max(0,now-q.get("received_at",q["timestamp"]))
+    if arrival_age>10:return "DELAYED"
+    if q.get("minute_precision"):
+        # Fresh messages with changing prices and minute-granularity timestamps.
+        # This is streaming, not proof of exchange-level real-time latency.
+        if age<=65 and now-q.get("last_change_at",q["timestamp"])<=10:return "STREAMING_MINUTE"
+        return "DELAYED"
+    return "LIVE" if age<=30 else "DELAYED"
+
+def live_chart_snapshot(symbol,frame,feed,now):
+    result={"symbol":symbol,"timeframe":frame,"server_time":int(now),"status":LIVE_STATUS.get(symbol,"CONNECTING"),"price":None,"timestamp":None,"forming":None,"ends_at":None}
+    if symbol=="XAU/USD" and not gold_session_open(now):
+        result["status"]="MARKET_CLOSED";return result
+    q=LIVE_QUOTES.get(symbol)
+    if not q:return result
+    status=live_feed_status(symbol,q,now)
+    result.update(status=status,timestamp=q["timestamp"],provider_age_seconds=round(max(0,now-q["timestamp"]),1),
+                  arrival_age_seconds=round(max(0,now-q.get("received_at",q["timestamp"])),1))
+    if status not in ("LIVE","STREAMING_MINUTE"):return result
+    result.update(price=q["price"])
+    rows=feed.get("bars",[]);closed=feed.get("close")
+    sec=TIMEFRAMES[frame][1]
+    if not rows or not closed or sec>86400:return result
+    if q["timestamp"]<closed:return result
+    # Use the last official candle's time grid; do not fabricate skipped bars.
+    origin=rows[-1][0];start=origin+((q["timestamp"]-origin)//sec)*sec
+    if start<closed or start<=origin or not start<=now<start+sec:return result
+    bins=LIVE_MINUTES[symbol]
+    obs=[bins[k] for k in sorted(bins) if start<=k<start+sec]
+    if not obs:return result
+    result.update(forming=[start,obs[0][1],max(b[2] for b in obs),min(b[3] for b in obs),obs[-1][4]],ends_at=start+sec,partial=True,missing_bars=max(0,(start-closed)//sec) if symbol=="BTC/USD" else 0)
+    return result
+
+async def live_quote_worker():
+    if not MARKET:
+        for s in SYMBOLS:LIVE_STATUS[s]="UNAVAILABLE"
+        return
+    from websockets.asyncio.client import connect
+    delay=5
+    while True:
+        try:
+            for s in SYMBOLS:LIVE_STATUS[s]="CONNECTING"
+            async with connect("wss://ws.twelvedata.com/v1/quotes/price",additional_headers={"X-TD-APIKEY":MARKET},open_timeout=12,close_timeout=3,ping_interval=20,max_size=262144) as ws:
+                await ws.send(json.dumps({"action":"subscribe","params":{"symbols":",".join(SYMBOLS)}}))
+                deadline=time.monotonic()+10
+                subscribed=False;seen_ticks=set()
+                while True:
+                    wait=max(.1,deadline-time.monotonic())
+                    try:raw=await asyncio.wait_for(ws.recv(),timeout=wait)
+                    except asyncio.TimeoutError:
+                        await ws.send('{"action":"heartbeat"}');deadline=time.monotonic()+10;continue
+                    event=json.loads(raw)
+                    if not isinstance(event,dict):continue
+                    if event.get("event")=="subscribe-status":
+                        success={x.get("symbol") for x in event.get("success",[]) if isinstance(x,dict)}
+                        for symbol in SYMBOLS:LIVE_STATUS[symbol]="WAITING_TICK" if symbol in success else "UNAVAILABLE"
+                        print("LIVE_CHART_SUBSCRIBE "+json.dumps({s:LIVE_STATUS[s] for s in SYMBOLS}),flush=True)
+                        subscribed=bool(success)
+                        if not subscribed:
+                            delay=300;break
+                    if record_live_tick(event,time.time()):
+                        sym=event['symbol']
+                        observe_live_tick(sym,LIVE_QUOTES[sym],time.time())
+                        if sym not in seen_ticks and time.time()-LIVE_QUOTES[sym]['timestamp']<=30:
+                            seen_ticks.add(sym);print('LIVE_CHART_FIRST_FRESH_TICK '+sym,flush=True)
+                        if not subscribed:subscribed=True
+                        delay=5
+                    if time.monotonic()>=deadline:
+                        await ws.send('{"action":"heartbeat"}');deadline=time.monotonic()+10
+        except asyncio.CancelledError:raise
+        except Exception as exc:
+            # Never log provider messages/URLs containing credentials.
+            print("LIVE_CHART_STREAM "+type(exc).__name__,flush=True)
+            for s in SYMBOLS:LIVE_STATUS[s]="RECONNECTING"
+            delay=min(300,max(10,delay*2))
+        await asyncio.sleep(delay)
+
+@asynccontextmanager
+async def lifespan(app):
+    try:
+        await asyncio.to_thread(init_store)
+    except Exception:
+        for state in STATES.values():
+            state["note"]="Database unavailable"
+    if STORE_OK:
+        try:await asyncio.to_thread(init_external_usage)
+        except Exception:pro_pilot.USAGE_READY=False
+        try:await asyncio.to_thread(init_probe_history)
+        except Exception:pass
+    task=asyncio.create_task(worker())
+    live_task=asyncio.create_task(live_quote_worker())
+    live_health_task=asyncio.create_task(live_health_worker())
+    try:
+        yield
+    finally:
+        task.cancel();live_task.cancel();live_health_task.cancel()
+        for research_task in RESEARCH_TASKS.values():research_task.cancel()
+        await asyncio.gather(task,live_task,live_health_task,*RESEARCH_TASKS.values(),return_exceptions=True)
+
+app=FastAPI(title="SignalX AI 2.0",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
+LOGIN_HTML="""<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SignalX AI · Kirish</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse at 85% 0%,#93703d44,transparent 45%),radial-gradient(ellipse at 15% 75%,#31577a55,transparent 60%),#070c14;color:#e9eef7;font:15px system-ui,sans-serif}main{width:min(100%,400px);padding:30px;border:1px solid #a1b9d355;border-radius:22px;background:linear-gradient(145deg,#40587266,#172639bb 38%,#0b1422cc 78%,#9a713025);backdrop-filter:blur(22px) saturate(140%);-webkit-backdrop-filter:blur(22px) saturate(140%);box-shadow:inset 0 1px 0 #ffffff33,0 18px 65px #0008}h1{color:#f1ce83;font-size:27px}p{color:#a3b1c4}input,button{width:100%;padding:13px;border-radius:9px;font:inherit;border:1px solid #33435a;margin:7px 0}input{color:white;background:#0b1320}button{background:linear-gradient(145deg,#f5dfa0,#b98a40);color:#111827;font-weight:bold;cursor:pointer;box-shadow:inset 0 1px 0 #fff8,0 4px 20px #d1a25322}#message{min-height:20px;color:#ffb0a8;font-size:13px}</style></head><body><main><h1>SignalX AI</h1><p>Shaxsiy boshqaruv paneliga kirish</p><form id="login"><label for="password">Sayt paroli</label><input id="password" type="password" autocomplete="current-password" minlength="6" required autofocus><button id="submit" type="submit">Kirish</button><p id="message" role="status"></p></form><p style="font-size:12px">Virtual savdo · PAPER ONLY</p></main><script>document.getElementById('login').onsubmit=async e=>{e.preventDefault();const b=document.getElementById('submit'),m=document.getElementById('message'),p=document.getElementById('password');b.disabled=true;m.textContent='';try{const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p.value})});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'Kirish muvaffaqiyatsiz.');p.value='';location.replace('/');}catch(e){p.value='';m.textContent=e.message;}finally{b.disabled=false;}};</script></body></html>"""
+
+class LoginBody(BaseModel):
+    password:str=Field(max_length=512)
+
+@app.middleware("http")
+async def private_site(request:Request,call_next):
+    # All application pages and data require an opaque, HttpOnly session.
+    # Same-origin checks apply to every mutation, including login/logout.
+    path=request.url.path
+    if request.method not in ("GET","HEAD","OPTIONS"):
+        origin=request.headers.get("origin","")
+        host=request.headers.get("host","")
+        if not host or origin!="https://"+host:
+            return JSONResponse({"detail":"Faqat saytning o‘zidan yuborilgan so‘rovlar"},status_code=403,headers={"Cache-Control":"no-store"})
+    if path!="/login":
+        try:valid=await asyncio.to_thread(session_valid,request.cookies.get(SESSION_COOKIE,""))
+        except Exception:
+            return JSONResponse({"detail":"Sessiya bazasi vaqtincha mavjud emas"},status_code=503,headers={"Cache-Control":"no-store"})
+        if not valid:
+            if path=="/" and request.method=="GET":
+                return RedirectResponse("/login",status_code=303,headers={"Cache-Control":"no-store"})
+            return JSONResponse({"detail":"Saytga kiring"},status_code=401,headers={"Cache-Control":"no-store"})
+    response=await call_next(request)
+    response.headers["Cache-Control"]="no-store"
+    response.headers["X-Content-Type-Options"]="nosniff"
+    response.headers["X-Frame-Options"]="DENY"
+    response.headers["Referrer-Policy"]="same-origin"
+    return response
+
+@app.get("/login")
+def login_page():
+    return HTMLResponse(LOGIN_HTML,headers={"Cache-Control":"no-store"})
+
+@app.post("/login")
+async def login(body:LoginBody):
+    await guard("Bearer "+body.password)
+    raw=await asyncio.to_thread(create_session)
+    response=JSONResponse({"ok":True})
+    response.set_cookie(SESSION_COOKIE,raw,max_age=SESSION_SECONDS,httponly=True,secure=True,samesite="strict",path="/")
+    return response
+
+@app.post("/api/logout")
+async def logout(request:Request):
+    await asyncio.to_thread(revoke_session,request.cookies.get(SESSION_COOKIE,""))
+    response=JSONResponse({"ok":True})
+    response.delete_cookie(SESSION_COOKIE,path="/",secure=True,httponly=True,samesite="strict")
+    return response
+
+@app.get("/")
+def home():
+    return FileResponse(ROOT/"index.html",headers={"Cache-Control":"no-store, max-age=0"})
+
+CHART_AI_LAST=0.0
+CHART_MANUAL_WAITERS=0
+class ChartAIInput(BaseModel):
+    prompt:str=Field(min_length=1,max_length=32000)
+    symbol:str="XAU/USD"
+    manual:bool=False
+    experiential:bool=True
+
+async def chart_shared_ai(body:ChartAIInput):
+    global CHART_AI_LAST, CHART_MANUAL_WAITERS, EXPLABS_RETRY_UNTIL
+    if body.symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
+    if not analysis_enabled(body.symbol):raise HTTPException(409,"Analysis OFF")
+    base=BASE_CACHE.get(body.symbol)
+    historical=(body.symbol=="XAU/USD" and not gold_session_open(time.time())) or not base or not base[1] or time.time()-(base[1][-1][0]+300)>600
+    if historical and not body.manual:
+        raise HTTPException(409,"Market closed or stale; historical analysis only")
+    # Parent lock serializes token reservation with the main AI engine.
+    if not STORE_OK or not AI_SETTINGS["free"] or not ((body.experiential and EXPLABS) or any(p["enabled"] for p in pro_pilot.providers())):
+        raise HTTPException(429,"Shared free AI disabled")
+    if not body.manual and (CHART_MANUAL_WAITERS or LOCK.locked() or time.monotonic()-CHART_AI_LAST<25):
+        raise HTTPException(429,"Automatic AI deferred")
+    if body.manual:CHART_MANUAL_WAITERS+=1
+    try:
+        try:await asyncio.wait_for(LOCK.acquire(),timeout=12 if body.manual else .2)
+        except asyncio.TimeoutError:raise HTTPException(429,"Shared AI busy; retry later")
+    finally:
+        if body.manual:CHART_MANUAL_WAITERS-=1
+    try:
+        if not analysis_enabled(body.symbol):raise HTTPException(409,"Analysis OFF")
+        # Local automatic throttling is not the provider's limit. Manual requests
+        # share the quota and provider cooldown, but are not blocked for 25s.
+        if not body.manual and time.monotonic()-CHART_AI_LAST<25:raise HTTPException(429,"Automatic AI cooldown")
+        if body.manual:
+            delay=max(0,5-(time.monotonic()-CHART_AI_LAST))
+            if delay:await asyncio.sleep(delay)
+        CHART_AI_LAST=time.monotonic()
+        async with httpx.AsyncClient(timeout=18) as client:
+            messages=[{"role":"system","content":"Respond to the supplied analysis prompt for "+body.symbol+" only. Do not invent market data. No orders or account actions. Return the requested format. "+("For market questions: market closed or feed stale, label data historical and do not issue a fresh trading signal. For greetings, reply normally." if historical else "Use the provided closed candle context.")},{"role":"user","content":body.prompt}]
+            deadline=time.monotonic()+28
+            async def try_experiential():
+                global EXPLABS_RETRY_UNTIL
+                if not body.experiential or not EXPLABS or EXPLABS_RETRY_UNTIL>time.time():return None
+                model=None
+                try:
+                    await refresh_catalog(client)
+                    pool=[m for m in choose_models(STATES[body.symbol],{}) if m.removesuffix(":free").split("/")[-1] not in ("gpt-6-luna-decisions","gemini-decision-1")]
+                    pool.sort(key=lambda m:("deepseek" in m.lower() or "reason" in m.lower(),))
+                    q=await refresh_free_quota(client,force=True)
+                    if not pool or not q.get("available") or q["remaining"]<len(body.prompt.encode("utf-8"))+8192:return None
+                    model=pool[0]
+                    resp=await client.post("https://api.experientiallabs.ai/v1/chat/completions",headers={"Authorization":"Bearer "+EXPLABS},json={"model":model,"messages":messages,"max_tokens":1800},timeout=12)
+                    if resp.status_code==200:
+                        answer=resp.json()["choices"][0]["message"]["content"]
+                        if isinstance(answer,str) and answer.strip():return {"text":answer,"model":model,"provider":"experiential","historical":historical}
+                    if resp.status_code==429:EXPLABS_RETRY_UNTIL=time.time()+300
+                    COOLDOWN[model]=time.time()+300
+                except asyncio.CancelledError:
+                    if model:COOLDOWN[model]=time.time()+120
+                    raise
+                except Exception:
+                    if model:COOLDOWN[model]=time.time()+120
+                return None
+            try:
+                primary=await asyncio.wait_for(try_experiential(),timeout=10 if pro_pilot.available_routes(pro_pilot.providers()) else 24)
+            except asyncio.TimeoutError:primary=None
+            if primary:return primary
+            raw=await pro_pilot.first_external(client,messages,max_tokens=1800,max_attempts=4,deadline=deadline)
+            if raw:return {**raw,"historical":historical}
+            raise HTTPException(503,"No approved free AI provider responded")
+    finally:LOCK.release()
+
+@app.get("/api/health")
+def health():
+    view=autotrade_view()
+    return {"ok":True,"mode":"PAPER_ONLY","configured":READY,"database_ready":STORE_OK,"auto_enabled":any(view["symbols"].values()),"symbols":list(SYMBOLS),"symbol_auto":view["symbols"],"autotrade":view,"analysis_enabled":analysis_controls()}
+
+class AutoControl(BaseModel):
+    enabled:StrictBool
+    strategies:dict[str,StrictBool]
+
+class AnalysisControl(BaseModel):
+    symbol:str
+    enabled:StrictBool
+
+@app.get("/api/analysis-control")
+def read_analysis_control():
+    return {"symbols":analysis_controls()}
+
+@app.post("/api/analysis-control")
+async def write_analysis_control(body:AnalysisControl):
+    if body.symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
+    if not STORE_OK:raise HTTPException(503,"Baza mavjud emas")
+    async with LOCK:
+        s=STATES[body.symbol]
+        if analysis_enabled(body.symbol)==body.enabled:return {"symbols":analysis_controls()}
+        before=dict(s)
+        s.update(analysis_enabled=body.enabled,signal="WAIT",votes=[],features={},strategies={},pending=None,last_poll=0,strategy_scans={},note="Yangi yopilgan sham kutilmoqda" if body.enabled else "Analysis OFF · AI token sarflanmaydi")
+        try:await asyncio.to_thread(persist,body.symbol)
+        except Exception:
+            s.clear();s.update(before);raise HTTPException(503,"Sozlama saqlanmadi")
+        if not body.enabled:
+            task=RESEARCH_TASKS.get(body.symbol)
+            if task and not task.done():task.cancel()
+        for key in list(CHART_AI_CACHE):
+            if key[0]==body.symbol:CHART_AI_CACHE.pop(key,None)
+        return {"symbols":analysis_controls()}
+
+@app.get("/api/autotrade")
+def read_autotrade():
+    return autotrade_view()
+
+@app.post("/api/autotrade")
+async def write_autotrade(body:AutoControl):
+    if set(body.strategies)!=set(STRATEGIES):
+        raise HTTPException(400,"Barcha 6 ta strategiya sozlamalari kerak")
+    if not STORE_OK:raise HTTPException(503,"Baza mavjud emas")
+    async with LOCK:
+        updated={"enabled":body.enabled,"strategies":dict(body.strategies)}
+        await asyncio.to_thread(persist_auto,updated)
+        AUTO_SETTINGS.update(updated)
+        for symbol,state in STATES.items():
+            pending=state.get("pending")
+            if pending and not auto_allowed(pending.get("strategies",[])):
+                state["pending"]=None
+                entry(state,"CANCEL",reason="AutoTrade sozlamasi o‘zgardi")
+                await asyncio.to_thread(persist,symbol)
+        return autotrade_view()
+
+@app.get("/api/state")
+async def state(symbol:str="XAU/USD"):
+    # Public, read-only paper dashboard. No credentials or private broker data.
+    if symbol not in STATES:
+        raise HTTPException(400,"Unsupported symbol")
+    async with LOCK:
+        s = STATES[symbol]
+        view = {k: s[k] for k in ("balance","position","pending","votes","features","signal","note","journal","chart","updated","halted")}
+        view["strategies"]=s.get("strategies",{})
+        view["model_stats"]=s.get("model_stats",{})
+        view["model_coverage"]=s.get("model_coverage",{})
+        view["last_ai_snapshot"]=s.get("last_ai_snapshot")
+        view["autotrade"]=autotrade_view()
+        view["analysis_enabled"]=analysis_enabled(symbol)
+        if not view["analysis_enabled"]:
+            view.update(signal="WAIT",votes=[],features={},strategies={},note="Analysis OFF · AI token sarflanmaydi",last_ai_snapshot=None,strategy_ai_history={})
+        view["strategy_timeframes"]=configured_timeframes(s)
+        view["strategy_ai_history"]=s.get("strategy_ai_history",{}) if analysis_enabled(symbol) else {}
+        view["strategy_defaults"]=STRATEGY_DEFAULTS
+        view["timeframes"]=list(TIMEFRAMES)
+        view["ai_total"]=len(enabled_model_ids())
+        view["ai_required"]=3
+        view["trendline_ai_policy"]={"min_confirmations":3,"threshold_pct":80,"denominator":"answered"}
+        return JSONResponse({**view,"symbol":symbol}, headers={"Cache-Control":"no-store"})
+
+# Display-only AI trendline analysis. Reuses the shared free provider router,
+# quota safeguards and closed market feed. Never modifies trade setup state.
+CHART_AI_CACHE={}
+CHART_AI_PENDING=set()
+CHART_AI_RETRY={}
+
+CHART_LINE_GROUPS=("GLOBAL_DESC","GLOBAL_ASC","LOCAL_DESC","LOCAL_ASC")
+
+def chart_line_candidates(rows,symbol):
+    """Four independent directional groups; confirmed anchors only.
+    A historical broken structure is drawn only up to its actual break,
+    not rejected simply because current price moved far away.
+    """
+    n=len(rows)
+    if n<24:return []
+    trs=[max(rows[k][2]-rows[k][3],abs(rows[k][2]-rows[k-1][4]),abs(rows[k][3]-rows[k-1][4])) for k in range(1,n)]
+    typical=sorted(trs)[len(trs)//2]
+    if not math.isfinite(typical) or typical<=0:return []
+    output=[]
+    for group in CHART_LINE_GROUPS:
+        global_scope=group.startswith("GLOBAL")
+        up=group.endswith("ASC");field=3 if up else 2
+        # Multiple pivot strengths are searched independently; broad lines
+        # must span a meaningful fraction of the available timeframe history.
+        windows=(12,8,5,3) if global_scope else (7,5,3,2)
+        min_span=max(16,min(160,int(n*.12))) if global_scope else 4
+        max_span=n-1 if global_scope else max(12,min(55,int(n*.28)))
+        local_start=0 if global_scope else max(0,n-400)
+        candidates={}
+        for w in windows:
+            pivots=[]
+            for i in range(max(w,local_start),n-w):
+                v=rows[i][field]
+                if all((rows[j][field]>=v if up else rows[j][field]<=v) and not (j<i and rows[j][field]==v) for j in range(i-w,i+w+1) if j!=i):
+                    pivots.append(i)
+            # For a long history, sample anchor candidates across the WHOLE
+            # period, retaining extreme highs/lows per chronological segment.
+            # Validate against every intervening candle, and count all pivots.
+            anchors=pivots
+            if global_scope and len(pivots)>56:
+                chunk=math.ceil(len(pivots)/28)
+                anchors=sorted({min(pivots[k:k+chunk],key=lambda q:rows[q][field]) if up else max(pivots[k:k+chunk],key=lambda q:rows[q][field]) for k in range(0,len(pivots),chunk)}|set(pivots[-16:])|{pivots[0],pivots[-1]})
+            for ai,i in enumerate(anchors):
+                for j in anchors[ai+1:]:
+                    span=j-i
+                    if span<min_span or span>max_span:continue
+                    v=rows[i][field];delta=rows[j][field]-v
+                    local_trs=sorted(trs[max(0,i-1):j])
+                    unit=max(typical*.4,local_trs[len(local_trs)//2] if local_trs else typical)
+                    if (delta if up else -delta)<unit*.08:continue
+                    slope=delta/span
+                    def at(k):return v+slope*(k-i)
+                    def body_violation(k):
+                        bar=rows[k]
+                        return at(k)-min(bar[1],bar[4]) if up else max(bar[1],bar[4])-at(k)
+                    # A trendline must stay outside every candle body. A small
+                    # wick tolerance only accommodates market noise; a true new
+                    # lower low / higher high cannot be skipped by the line.
+                    epsilon=max(abs(v)*1e-10,1e-9)
+                    wick_tol=unit*.08
+                    def wick_violation(k):
+                        return at(k)-rows[k][3] if up else rows[k][2]-at(k)
+                    def violation(k):
+                        if body_violation(k)>epsilon:return "BODY"
+                        if wick_violation(k)>wick_tol+epsilon:return "WICK"
+                        return None
+                    # No body crossings, even a single candle, between A and B.
+                    if any(violation(k) for k in range(i,j+1)):continue
+                    # Stop the historical geometry BEFORE its first invalid bar.
+                    # This is a display invalidation, not a trading breakout.
+                    breach=None;break_reason=None
+                    for k in range(j+1,n):
+                        why=violation(k)
+                        if why:
+                            breach=k;break_reason=why;break
+                    end_idx=breach-1 if breach is not None else n-1
+                    end=at(end_idx)
+                    if not math.isfinite(end) or end<=0:continue
+                    hits=[i]
+                    for k in pivots:
+                        if k<=i or k>=end_idx+1 or k==j:continue
+                        if abs(rows[k][field]-at(k))<=unit*.25 and not violation(k) and all(abs(k-q)>=max(2,w//2) for q in hits+[j]):hits.append(k)
+                    hits=sorted(hits+[j])
+                    recent=n-1-hits[-1]
+                    dist=abs(rows[-1][4]-at(n-1))/typical
+                    # Prefer meaningful swing anchors and active geometry over
+                    # a high touch count obtained from an outdated broken line.
+                    score=(min(len(hits),6)*9+25+w*2.5+
+                           (span/max(1,n-1)*60 if global_scope else max(0,30-recent*.65)+min(span,35)*.3)
+                           +((14 if global_scope else 30) if breach is None else 0))
+                    candidate={"group":group,"scope":"GLOBAL" if global_scope else "LOCAL","up":up,
+                        "direction":"ASC" if up else "DESC","start":rows[i][0],"anchor2":rows[j][0],
+                        "end":rows[end_idx][0],"price":v,"anchor2_price":rows[j][field],"price2":round(end,8),
+                        "span_bars":span,"touches":len(hits),"touch_times":[rows[k][0] for k in hits],
+                        "geometry_version":2,"body_crosses":0,"wick_tolerance":round(wick_tol,10),
+                        "dist":round(dist,3),"score":round(score,2),"pivot_strength":w,
+                        "status":"BROKEN" if breach is not None else "ACTIVE",
+                        "break_time":rows[breach][0] if breach is not None else None,"break_reason":break_reason}
+                    key=(i,j)
+                    if key not in candidates or candidates[key]["score"]<score:candidates[key]=candidate
+        ranked=sorted(candidates.values(),key=lambda c:c["score"],reverse=True)[:5]
+        for k,c in enumerate(ranked,1):
+            c["id"]=group+str(k);output.append(c)
+    return output
+
+def trendline_trade_setup(rows,symbol,atr):
+    """Paper trade candidate from the SAME strict geometry as the chart.
+    The existing independent AI vote gate is the sole final signal approval.
+    """
+    result={"name":"Trendline Trade","candidate":"WAIT","signal":"WAIT",
+        "reason":"Strict AI trendline: yangi rejection yoki breakout/retest kutilmoqda",
+        "levels":{},"ai_confirmations":0,"engine":LIVE_TRENDLINE_VERSION,"pro_signal":"WAIT"}
+    if len(rows)<40 or not math.isfinite(atr) or atr<=0:return result
+    n=len(rows);last=n-1;idx={b[0]:i for i,b in enumerate(rows)}
+    _,o,h,l,c=rows[-1]
+    if c<=0:return result
+    candidates=chart_line_candidates(rows,symbol)
+    result["reason"]+=f" · {len(candidates)} geometrik nomzod"
+    setups=[]
+    for line in candidates:
+        a,b=idx[line["start"]],idx[line["anchor2"]]
+        w=line["pivot_strength"];d=1 if line["up"] else -1
+        slope=(line["anchor2_price"]-line["price"])/(b-a)
+        def at(k):return line["price"]+slope*(k-a)
+        def confirmed_before(k):
+            return sum(idx[t]+w<k for t in line["touch_times"])
+        def rejection(side):
+            span=h-l
+            if span<=0 or (c-o)*side<.10*atr:return False
+            wick=min(o,c)-l if side==1 else h-max(o,c)
+            return ((c-l if side==1 else h-c)>=.60*span and wick>=.15*abs(c-o))
+        level=at(last)
+        if level<=0 or abs(c-level)>1.5*atr:continue
+        side=None;event=None;breakout=None
+        if line["status"]=="ACTIVE":
+            touch=l if d==1 else h
+            if confirmed_before(last)>=3 and b+w<last and abs(touch-level)<=.20*atr and (c-level)*d>=.12*atr and rejection(d):
+                side=d;event="BOUNCE"
+        else:
+            invalid=idx.get(line.get("break_time"))
+            if invalid is None or invalid<last-8 or invalid>=last:continue
+            # Geometry may be invalidated by a wick; a trade additionally
+            # requires a decisive close break and a later confirmed retest.
+            k=next((q for q in range(invalid,last) if (rows[q][4]-at(q))*d<-.15*atr),None)
+            if k is None or b+w>=k or confirmed_before(k)<3:continue
+            if (rows[k][1]-rows[k][4])*d<.40*atr:continue
+            if any((rows[q][4]-at(q))*d>.15*atr for q in range(k+1,n)):continue
+            touch=h if d==1 else l
+            if abs(touch-level)<=.25*atr and (c-level)*d<=-.12*atr and rejection(-d):
+                side=-d;event="BREAK_RETEST";breakout=rows[k][0]
+        if side is None:continue
+        direction="BUY" if side==1 else "SELL"
+        risk=max(atr*1.5,.50 if symbol=="XAU/USD" else c*.001)
+        sl=c-side*risk;tp1=c+side*risk*1.5;tp2=c+side*risk*2
+        if min(sl,tp1,tp2)<=0:continue
+        lv={"entry":c,"sl":sl,"tp1":tp1,"tp2":tp2,"rr_tp1":1.5,"rr_tp2":2.0,
+            "anchor1_time":line["start"],"anchor1_price":line["price"],
+            "anchor2_time":line["anchor2"],"anchor2_price":line["anchor2_price"],
+            "trendline_now":level,"line_end_time":line["end"],"line_end_price":line["price2"],
+            "touches":line["touches"],"distance_atr":abs(c-level)/atr,
+            "body_crosses":line["body_crosses"],"trade_group":line["group"],"trade_event":event,
+            "line_status":line["status"],"breakout_time":breakout}
+        score=line["score"]-15*abs(c-level)/atr
+        setups.append((direction,score,lv))
+    if not setups:return result
+    if len({x[0] for x in setups})>1:
+        result["reason"]="Strict AI trendline: qarama-qarshi texnik tasdiqlar · WAIT";return result
+    direction,_,lv=max(setups,key=lambda x:x[1])
+    result.update(candidate=direction,pro_signal=direction,levels=lv,
+        reason=f"Strict AI trendline · {lv['trade_group']} · {lv['trade_event']} · {lv['touches']} touch · 0 body cross · AI tasdig‘i kutilmoqda")
+    return result
+
+def chart_display_candidates(rows,symbol):
+    """Keep full history available, but prefer major lines in current structure.
+    Do not alter the worker's existing trade-candidate or risk logic."""
+    full=chart_line_candidates(rows,symbol)
+    recent=chart_line_candidates(rows[-400:],symbol) if len(rows)>400 else full
+    idx={b[0]:i for i,b in enumerate(rows)}
+    n=len(rows);out=[]
+    for group in CHART_LINE_GROUPS:
+        broad=[c for c in full if c["group"]==group]
+        if group.startswith("LOCAL"):
+            chosen=broad
+        else:
+            pool=[c for c in recent if c["group"]==group]
+            # Keep older anchors if their meaningful touches or break are
+            # recent, rather than preferring an unrelated old historical line.
+            for c in broad:
+                last_touch=idx.get(c["touch_times"][-1],-1)
+                end=idx.get(c["end"],-1)
+                if last_touch>=n-100 or (c["status"]=="BROKEN" and end>=n-100):
+                    pool.append(c)
+            distinct={}
+            for c in pool:
+                k=(c["start"],c["anchor2"])
+                if k not in distinct or c["score"]>distinct[k]["score"]:distinct[k]=c
+            def rank(c):
+                latest=idx.get(c["touch_times"][-1],-1)
+                end=idx.get(c["end"],-1)
+                return (latest>=n-100 or (c["status"]=="BROKEN" and end>=n-100),
+                        c["status"]=="ACTIVE",latest>=n-400,
+                        min(c["touches"],6),latest,c["score"])
+            chosen=sorted(distinct.values(),key=rank,reverse=True)[:5] or broad
+            # If relevant current candidates exist, exclude obsolete structures
+            # from the AI choice rather than forcing an old line on the chart.
+            relevant=[c for c in chosen if rank(c)[0]]
+            if relevant:chosen=relevant
+        for i,c in enumerate(chosen,1):
+            c=dict(c);c["id"]=group+str(i)
+            c["historical_only"]=idx.get(c["touch_times"][-1],-1)<n-400 and not (c["status"]=="BROKEN" and idx.get(c["end"],-1)>=n-100)
+            out.append(c)
+    return out
+
+def parse_chart_ai(answer,candidates):
+    by_id={c["id"]:c for c in candidates}
+    groups={g:{c["id"] for c in candidates if c["group"]==g} for g in CHART_LINE_GROUPS}
+    for pos,ch in enumerate(answer):
+        if ch!="{":continue
+        try:obj,_=json.JSONDecoder().raw_decode(answer[pos:])
+        except ValueError:continue
+        selected=obj.get("selected") if isinstance(obj,dict) else None
+        if not isinstance(selected,dict) or set(selected)!=set(CHART_LINE_GROUPS):continue
+        if any((not isinstance(selected[g],str) or selected[g] not in groups[g]) if groups[g] else selected[g] is not None for g in CHART_LINE_GROUPS):continue
+        return [by_id[selected[g]] for g in CHART_LINE_GROUPS if selected[g] is not None]
+    raise ValueError("AI must independently select one candidate per available group")
+
+@app.post("/api/strategy-chart/ai-trendlines")
+async def ai_chart_trendlines(symbol:str="XAU/USD",timeframe:str="M15"):
+    if symbol not in STATES or timeframe!=configured_timeframes(STATES[symbol])["trendline"]:
+        raise HTTPException(400,"Instrument or timeframe mismatch")
+    if not analysis_enabled(symbol):return {"status":"ANALYSIS_OFF","lines":[]}
+    key=(symbol,timeframe)
+    state=STATES[symbol]
+    feed=state.get("trendline_chart_feed",{})
+    if feed.get("frame")!=timeframe:feed=state.get("strategy_chart_feed",{}).get(timeframe,{})
+    rows=feed.get("bars",[]);close=feed.get("close")
+    if not rows or not close:return {"status":"NO_DATA","lines":[]}
+    history_key=feed.get("history_key") or f"{close}:{rows[0][0]}:{len(rows)}"
+    cached=CHART_AI_CACHE.get(key)
+    if cached and cached.get("history_key")==history_key:return cached
+    if key in CHART_AI_PENDING or time.monotonic()<CHART_AI_RETRY.get(key,0) or LOCK.locked():
+        return {"status":"AI_WAIT","candle_close":close,"lines":[]}
+    CHART_AI_PENDING.add(key)
+    CHART_AI_RETRY[key]=time.monotonic()+90
+    try:
+        candidates=await asyncio.to_thread(chart_display_candidates,rows,symbol)
+        if not candidates:
+            result={"status":"NO_STRUCTURE","candle_close":close,"lines":[],"groups":{g:"NOT_FOUND" for g in CHART_LINE_GROUPS}}
+        else:
+            prompt=json.dumps({"task":"Rank four independent trendline groups using confirmed candle anchors. You MUST choose exactly one candidate ID from EACH nonempty group; null only for groups without candidates. GLOBAL_DESC: broad falling swing highs; GLOBAL_ASC: broad rising swing lows; LOCAL_DESC: recent falling highs; LOCAL_ASC: recent rising lows. Prefer the major swing low followed by higher lows for ASC and major swing high followed by lower highs for DESC. Prefer current market structure, recent confirmed touches and ACTIVE lines with meaningful clean anchors. The global group uses both full history and recent major swings; do not prefer obsolete structures merely because they are longer. Historical-only candidates are fallback, not current support/resistance. Do not select a weaker historical line merely for more touches. All candidates have zero body crossings. BROKEN is a historical geometry invalidation, not a current trade signal. Never invent anchors or prices. Return ONLY JSON with all four keys, e.g. {\"selected\":{\"GLOBAL_DESC\":\"GLOBAL_DESC1\",\"GLOBAL_ASC\":null,\"LOCAL_DESC\":\"LOCAL_DESC1\",\"LOCAL_ASC\":\"LOCAL_ASC1\"}}.","symbol":symbol,"timeframe":timeframe,"candidates":candidates,"global_ohlc_sample":rows[::max(1,math.ceil(len(rows)/80))],"recent_closed_ohlc":rows[-80:]},separators=(",",":"))
+            raw=await chart_shared_ai(ChartAIInput(prompt=prompt,symbol=symbol,manual=True))
+            lines=parse_chart_ai(raw["text"],candidates)
+            result={"status":"AI_OK","candle_close":close,"lines":lines,"groups":{g:("FOUND" if any(c["group"]==g for c in lines) else "NOT_FOUND") for g in CHART_LINE_GROUPS},"model":raw.get("model"),"provider":raw.get("provider")}
+        current=STATES[symbol].get("trendline_chart_feed",{})
+        if current.get("frame")!=timeframe:current=STATES[symbol].get("strategy_chart_feed",{}).get(timeframe,{})
+        current_rows=current.get("bars",[])
+        current_key=current.get("history_key") or (f"{current.get('close')}:{current_rows[0][0]}:{len(current_rows)}" if current_rows else None)
+        if current_key!=history_key:return {"status":"AI_WAIT","candle_close":close,"lines":[]}
+        result["history_key"]=history_key
+        CHART_AI_CACHE[key]=result
+        return result
+    except (HTTPException,ValueError,TypeError,KeyError):
+        return {"status":"AI_UNAVAILABLE","candle_close":close,"lines":[]}
+    finally:
+        CHART_AI_PENDING.discard(key)
+
+# Shared display-only history, keyed by instrument and timeframe, not by strategy.
+DISPLAY_HISTORY={}
+DISPLAY_RETRY={}
+DISPLAY_LOCK=asyncio.Lock()
+DISPLAY_NEXT=0
+
+def display_source(symbol,frame):
+    state=STATES[symbol]
+    choices=[state.get("strategy_chart_feed",{}).get(frame,{}),
+             DISPLAY_CANDLE_CACHE.get(symbol,{}).get(frame,{})]
+    trend=state.get("trendline_chart_feed",{})
+    if trend.get("frame")==frame:choices.append(trend)
+    if frame=="M5":
+        choices.append(state.get("ict_m5_history",{}))
+        base=BASE_CACHE.get(symbol)
+        if base and base[1]:choices.append({"bars":base[1],"close":base[1][-1][0]+300,"source":"native"})
+    base=BASE_CACHE.get(symbol)
+    sec=TIMEFRAMES[frame][1]
+    aggregate_source=base[1] if base and base[1] else state.get("ict_m5_history",{}).get("bars",[])
+    if aggregate_source and 300<sec<=28800 and sec%300==0:
+        rows=aggregate(aggregate_source,sec)
+        if rows:choices.append({"bars":rows,"close":rows[-1][0]+sec,"source":"aggregate"})
+    for key in ((symbol,frame,2400 if symbol=="XAU/USD" else 2000),(symbol,frame)):
+        native=TF_CACHE.get(key)
+        if native and native[1]:choices.append({"bars":native[1],"close":native[2],"source":"native"})
+    choices.append(DISPLAY_HISTORY.get((symbol,frame),{}))
+    valid=[x for x in choices if x.get("bars") and x.get("close")]
+    if not valid:return {}
+    latest=max(valid,key=lambda x:(x["close"],len(x["bars"])))
+    bars=latest["bars"][-2000:]
+    for other in sorted(valid,key=lambda x:len(x["bars"]),reverse=True):
+        bars=merge_trendline_history(other["bars"],bars,2000)
+    return {**latest,"bars":bars,"source":"native" if any(x.get("source")=="native" and len(x["bars"])>=len(bars) for x in valid) else "fallback",
+            "history_key":f"{latest['close']}:{bars[0][0]}:{len(bars)}"}
+
+async def display_history(symbol,frame):
+    global DISPLAY_NEXT
+    key=(symbol,frame)
+    feed=display_source(symbol,frame)
+    now=time.monotonic()
+    market_closed=symbol=="XAU/USD" and not gold_session_open(time.time())
+    age=time.time()-feed.get("close",0)
+    need=len(feed.get("bars",[]))<2000 or (not market_closed and age>=max(300,TIMEFRAMES[frame][1]+60))
+    if MARKET and need and now>=DISPLAY_RETRY.get(key,0) and now>=DISPLAY_NEXT and not DISPLAY_LOCK.locked():
+        async with DISPLAY_LOCK:
+            DISPLAY_NEXT=time.monotonic()+10
+            DISPLAY_RETRY[key]=time.monotonic()+(3600 if market_closed or TIMEFRAMES[frame][1]>=86400 else 300)
+            try:
+                async with httpx.AsyncClient(timeout=8) as client:
+                    rows,close=await asyncio.wait_for(native_bars(client,symbol,frame,2400 if symbol=="XAU/USD" else 2000),timeout=9)
+                old=display_source(symbol,frame)
+                if not old or close>=old.get("close",0):
+                    bars=merge_trendline_history(old.get("bars",[]),rows,2000)
+                    DISPLAY_HISTORY[key]={"bars":bars,"close":close,"source":"native","updated":utcnow().isoformat()}
+                else:
+                    bars=merge_trendline_history(rows,old["bars"],2000)
+                    DISPLAY_HISTORY[key]={**old,"bars":bars}
+            except (ValueError,httpx.HTTPError,KeyError,TypeError,asyncio.TimeoutError):
+                pass
+            feed=display_source(symbol,frame)
+    return feed
+
+@app.get("/api/strategy-chart/live")
+async def strategy_chart_live(symbol:str="XAU/USD",timeframe:str="M15",strategy:str="trendline"):
+    if symbol not in STATES or timeframe not in TIMEFRAMES or (strategy not in STRATEGIES and strategy not in ("chart","views")):
+        raise HTTPException(400,"Instrument yoki timeframe noto‘g‘ri")
+    state=STATES[symbol]
+    if strategy in STRATEGIES and strategy not in ("ict","fibonacci","ob","snr","classic") and timeframe!=configured_timeframes(state)[strategy]:raise HTTPException(400,"Timeframe mismatch")
+    if strategy=="views" and timeframe not in ("M5","M30"):raise HTTPException(400,"Timeframe mismatch")
+    if strategy=="trendline":
+        feed=state.get("trendline_chart_feed",{})
+        if feed.get("frame")!=timeframe:feed=state.get("strategy_chart_feed",{}).get(timeframe,{})
+    else:feed=display_source(symbol,timeframe)
+    return JSONResponse(live_chart_snapshot(symbol,timeframe,feed,time.time()),headers={"Cache-Control":"no-store"})
+
+@app.get("/api/strategy-chart")
+async def strategy_chart(symbol:str="XAU/USD",strategy:str="ict",timeframe:str|None=None):
+    timeframe=timeframe or ("M5" if strategy in ("ict","fibonacci","ob","snr","classic") else "M15")
+    if symbol not in STATES or (strategy not in STRATEGIES and strategy!="chart") or timeframe not in TIMEFRAMES:
+        raise HTTPException(400,"Instrument yoki strategiya noto‘g‘ri")
+    # The event loop serializes this synchronous snapshot; never block chart reads behind AI requests.
+    s=STATES[symbol]
+    frame=configured_timeframes(s)[strategy] if strategy in STRATEGIES and strategy not in ("ict","fibonacci","ob","snr","classic") else timeframe
+    analysis_frame="M5" if strategy in ("ict","fibonacci","ob","snr","classic") else frame
+    feed=s.get("strategy_chart_feed",{}).get(frame,{})
+    extended=s.get("trendline_chart_feed",{})
+    if strategy=="trendline":
+        if extended.get("frame")==frame and extended.get("bars"):feed=extended
+    else:feed=await display_history(symbol,frame) or feed
+    if not analysis_enabled(symbol):
+        return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,"market_closed":symbol=="XAU/USD" and not gold_session_open(time.time()),"bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),"history_key":feed.get("history_key"),"history_limit":2000,"history_source":feed.get("source"),"ema":{},"setup":{"candidate":"WAIT","signal":"WAIT","reason":"Analysis OFF","levels":{}},"history":[],"outcomes":[],"ict_context":{},"fib_context":{},"ob_context":{},"snr_context":{},"classic_context":{},"analysis_timeframe":analysis_frame,"halted":s.get("halted",False),"source":s.get("market_source","Twelve Data"),"note":"Analysis OFF","analysis_enabled":False},headers={"Cache-Control":"no-store"})
+    setup=s.get("strategies",{}).get(strategy,{})
+    if strategy=="chart" or setup.get("timeframe")!=analysis_frame or setup.get("engine")!=live_engine_for(strategy):setup={}
+    if strategy=="classic" and not setup:
+        setup={"candidate":"WAIT","signal":"WAIT","reason":"Smart Classic AI · M5 tahlili kutilmoqda","levels":{},"engine":pro_strategy_engine.CLASSIC_VERSION,"timeframe":"M5"}
+    if strategy=="snr" and not setup:
+        setup={"candidate":"WAIT","signal":"WAIT","reason":"Smart SNR AI · M5 tahlili kutilmoqda","levels":{},"engine":pro_strategy_engine.SNR_VERSION,"timeframe":"M5"}
+    if strategy=="ob" and not setup:
+        setup={"candidate":"WAIT","signal":"WAIT","reason":"Smart OB AI · M5 tahlili kutilmoqda","levels":{},"engine":pro_strategy_engine.OB_VERSION,"timeframe":"M5"}
+    if strategy=="fibonacci" and not setup:
+        setup={"candidate":"WAIT","signal":"WAIT","reason":"Fibonacci Hybrid AI · M5 tahlili kutilmoqda","levels":{},"engine":pro_strategy_engine.FIB_VERSION,"timeframe":"M5"}
+    classic_context={}
+    if strategy=="classic":
+        pivots={}
+        for f in ("D1","W1","MN1"):
+            source=feed if f==frame else display_source(symbol,f)
+            if f!=frame and (not source.get("bars") or time.time()-source.get("close",0)>TIMEFRAMES[f][1]+3600):
+                source=await display_history(symbol,f) or source
+            pivots[f]=source.get("bars",[])
+        # Coinbase daily UTC bars can construct complete weekly/monthly pivots.
+        # Missing days are never filled; only completed calendar periods qualify.
+        if symbol=="BTC/USD" and pivots.get("D1"):
+            today=dt.datetime.now(dt.timezone.utc).date()
+            grouped={}
+            for f in ("W1","MN1"):
+                if pivots.get(f):continue
+                grouped.clear()
+                for row in pivots["D1"]:
+                    date=dt.datetime.fromtimestamp(row[0],dt.timezone.utc).date()
+                    start=date-dt.timedelta(days=date.weekday()) if f=="W1" else date.replace(day=1)
+                    grouped.setdefault(start,{})[date]=row
+                result=[]
+                for start,days in sorted(grouped.items()):
+                    end=start+dt.timedelta(days=7) if f=="W1" else start.replace(year=start.year+(start.month==12),month=start.month%12+1)
+                    expected=(end-start).days
+                    if end>today or len(days)!=expected:continue
+                    rr=[days[start+dt.timedelta(days=i)] for i in range(expected)]
+                    result.append([rr[0][0],rr[0][1],max(b[2] for b in rr),min(b[3] for b in rr),rr[-1][4]])
+                if result:pivots[f]=result
+        classic_context=pro_strategy_engine.classic_chart_context(feed.get("bars",[]),frame,pivots)
+    snr_context={}
+    if strategy=="snr":
+        snr_context=pro_strategy_engine.snr_chart_context(feed.get("bars",[]),frame)
+        snr_context["higher"]=[pro_strategy_engine.snr_chart_context(display_source(symbol,f).get("bars",[]),f) for f in ("H1","H4") if f!=frame]
+    ob_context={}
+    if strategy=="ob":
+        ob_context=pro_strategy_engine.ob_chart_context(feed.get("bars",[]),frame)
+        ob_context["higher"]=[pro_strategy_engine.ob_chart_context(display_source(symbol,f).get("bars",[]),f) for f in ("H1","H4") if f!=frame]
+    fib_context=pro_strategy_engine.fibonacci_chart_context(feed.get("bars",[]),frame) if strategy=="fibonacci" else {}
+    ict_context={}
+    if strategy=="ict":
+        day=display_source(symbol,"D1").get("bars",[])
+        week=display_source(symbol,"W1").get("bars",[])
+        if not week and symbol=="XAU/USD":week=(await display_history(symbol,"W1")).get("bars",[])
+        if not week and symbol=="BTC/USD" and day:
+            grouped={}
+            for row in day:
+                date=dt.datetime.fromtimestamp(row[0],dt.timezone.utc).date()
+                start=date-dt.timedelta(days=date.weekday());grouped.setdefault(start,{})[date]=row
+            for start,days in sorted(grouped.items()):
+                if len(days)!=7 or start+dt.timedelta(days=7)>dt.datetime.now(dt.timezone.utc).date():continue
+                rr=[days[start+dt.timedelta(days=i)] for i in range(7)]
+                week.append([rr[0][0],rr[0][1],max(b[2] for b in rr),min(b[3] for b in rr),rr[-1][4]])
+        ict_context=ict_smart_engine.chart_context(feed.get("bars",[]),TIMEFRAMES[frame][1],frame,day,week,display_source(symbol,"M15").get("bars",[]))
+    if strategy=="ict" and not setup:
+        setup={"candidate":"WAIT","signal":"WAIT","reason":("ICT V6 · M5 analysis pending; "+s.get("note","")) if frame=="M5" else "ICT V6 · grafik konteksti; M5 signal alohida","levels":{},"engine":ict_smart_engine.VERSION,"news":ict_smart_engine.news_state(ICT_NEWS_CACHE["events"],time.time(),ICT_NEWS_CACHE["fetched"]),"timeframe":"M5","research_only":True}
+    market_closed=symbol=="XAU/USD" and not gold_session_open(time.time())
+    if market_closed and not setup.get("historical"):setup={}
+    history=s.get("strategy_signal_history",{}).get(strategy,{}).get(analysis_frame,[])
+    if strategy in ("ict","fibonacci","snr","classic") and frame!="M5":
+        older=s.get("strategy_signal_history",{}).get(strategy,{}).get(frame,[])
+        history=sorted({h["id"]:h for h in [*older,*history] if h.get("id")}.values(),key=lambda h:h["time"])
+    if symbol=="XAU/USD" and TIMEFRAMES[frame][1]<86400:
+        history=[h for h in history if valid_market_bar(symbol,h["time"],h.get("candle_close") or h["time"]+TIMEFRAMES.get(h.get("timeframe",frame),TIMEFRAMES[frame])[1])]
+    outcomes=[{"time":e["candle_time"],"kind":e["kind"]+" HIT","side":e.get("side")} for e in s.get("journal",[]) if e.get("kind") in ("TP","SL") and isinstance(e.get("candle_time"),(int,float)) and (strategy=="chart" or (strategy in e.get("strategies",[]) and e.get("timeframes",{}).get(strategy)==analysis_frame))]
+    return JSONResponse({"symbol":symbol,"strategy":strategy,"timeframe":frame,"market_closed":market_closed,
+        "bars":feed.get("bars",[]),"candle_close":feed.get("close"),"updated":feed.get("updated"),
+        "history_key":feed.get("history_key") or (f"{feed.get('close')}:{feed['bars'][0][0]}:{len(feed['bars'])}" if feed.get("bars") else None),"history_limit":2000,"history_source":feed.get("source"),
+        "ema":({str(n):[[b[0],pro_strategy_engine.technical_ema([x[4] for x in feed["bars"][max(0,i-399):i+1]],n)] for i,b in enumerate(feed.get("bars",[])) if i>=n-1] for n in (20,50,200)} if strategy in ("technical","classic") else {}),
+        "setup":setup,"history":history,"outcomes":outcomes,"ict_context":ict_context,"fib_context":fib_context,"ob_context":ob_context,"snr_context":snr_context,"classic_context":classic_context,"analysis_timeframe":"M5" if strategy in ("ict","fibonacci","ob","snr","classic") else frame,
+        "halted":s.get("halted",False),"source":s.get("market_source","Twelve Data")+" closed OHLC","note":s.get("note","")},
+        headers={"Cache-Control":"no-store"})
+
+class FreeProviderControl(BaseModel):
+    provider:str
+    enabled:StrictBool
+
+@app.post("/api/ai-providers/control")
+async def free_provider_control(body:FreeProviderControl):
+    if not pro_pilot.control(body.provider,body.enabled):raise HTTPException(400,"API key yoki bepul tarif tasdig‘i kerak")
+    return {"ok":True,"providers":pro_pilot.providers()}
+
+@app.get("/api/research-backtest")
+async def research_backtest(symbol:str="XAU/USD"):
+    if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
+    job=RESEARCH_TASKS.get(symbol)
+    return JSONResponse({"symbol":symbol,"running":bool(job and not job.done()),"result":RESEARCH_RESULTS.get(symbol),"current_config":configured_timeframes(STATES[symbol])},headers={"Cache-Control":"no-store"})
+
+@app.get("/api/technical-views")
+async def technical_views_report(symbol:str="XAU/USD",timeframe:str="M30"):
+    if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
+    s=STATES[symbol]
+    closed=symbol=="XAU/USD" and not gold_session_open(time.time())
+    if timeframe not in ("M30","M5"):raise HTTPException(400,"Timeframe mismatch")
+    feed=await display_history(symbol,timeframe)
+    return JSONResponse({"symbol":symbol,"market_closed":closed,"report":s.get("technical_views") if analysis_enabled(symbol) else None,"analysis_enabled":analysis_enabled(symbol),"chart_feed":feed,"chart_frame":timeframe,"halted":s.get("halted",False)},headers={"Cache-Control":"no-store"})
+
+@app.get("/assets/technical-views.js")
+def technical_views_script():
+    return FileResponse(ROOT/"technical_views.js",media_type="application/javascript")
+
+@app.get("/assets/strategy-charts.js")
+def strategy_chart_script():
+    return FileResponse(ROOT/"strategy_charts.js",media_type="application/javascript")
+
+@app.get("/assets/klinecharts.js")
+def klinechart_script():
+    return FileResponse(ROOT/"vendor"/"klinecharts.min.js",media_type="application/javascript")
+
+@app.get("/assets/klinecharts-license")
+def klinechart_license():
+    return FileResponse(ROOT/"vendor"/"KLINECHARTS_LICENSE",media_type="text/plain")
+
+@app.get("/assets/lightweight-charts.js")
+def lightweight_chart_script():
+    return FileResponse(ROOT/"vendor"/"lightweight-charts.standalone.production.js",media_type="application/javascript")
+
+@app.get("/assets/lightweight-notice")
+def lightweight_notice():
+    return FileResponse(ROOT/"vendor"/"NOTICE",media_type="text/plain")
+
+@app.get("/assets/lightweight-license")
+def lightweight_license():
+    return FileResponse(ROOT/"vendor"/"LICENSE",media_type="text/plain")
+
+class TimeframeControl(BaseModel):
+    symbol:str
+    strategy:str
+    timeframe:str
+
+@app.post("/api/strategy-timeframe")
+async def change_timeframe(body:TimeframeControl):
+    if body.symbol not in STATES or body.strategy not in STRATEGIES or body.timeframe not in TIMEFRAMES:
+        raise HTTPException(400,"Instrument, strategiya yoki timeframe noto‘g‘ri")
+    if body.strategy in ("ict","technical","fibonacci","ob","snr","classic") and body.timeframe!="M5":raise HTTPException(400,"Fixed M5 entry chart; multi-timeframe analysis is automatic")
+    async with LOCK:
+        state=STATES[body.symbol]
+        if configured_timeframes(state)[body.strategy]!=body.timeframe:
+            state.setdefault("strategy_timeframes",{})[body.strategy]=body.timeframe
+            state.setdefault("strategy_scans",{}).pop(body.strategy,None)
+            state.get("strategies",{}).pop(body.strategy,None)
+            if state.get("pending") and body.strategy in state["pending"].get("strategies",[]):
+                state["pending"]=None
+            state["signal"]="WAIT"
+            state["last_poll"]=0
+            state["note"]=STRATEGIES[body.strategy]+" "+body.timeframe+": yangi tahlil kutilmoqda"
+            await asyncio.to_thread(persist,body.symbol)
+        return {"ok":True,"strategy_timeframes":configured_timeframes(state)}
+
+@app.get("/api/models")
+async def model_catalog(symbol:str="XAU/USD"):
+    if symbol not in STATES:raise HTTPException(400,"Unsupported symbol")
+    return JSONResponse({"settings":settings_view(),"models":CATALOG["models"],"external_providers":pro_pilot.providers(),"experiential_probes":EXPLABS_PROBE_HISTORY,"updated":CATALOG["updated"],"error":CATALOG["error"],"stats":STATES[symbol].get("model_stats",{}),"min_samples":MIN_RANK_SAMPLES,"panel_size":len(enabled_model_ids()),"coverage":STATES[symbol].get("model_coverage",{}),"attempts":STATES[symbol].get("model_attempts",{})},headers={"Cache-Control":"no-store"})
+
+@app.get("/api/ai-settings")
+async def read_ai_settings():
+    return JSONResponse(settings_view(),headers={"Cache-Control":"no-store"})
+
+@app.post("/api/ai-settings")
+async def write_ai_settings(body:AIControl):
+    if not STORE_OK:raise HTTPException(503,"Baza mavjud emas")
+    async with LOCK:
+        today=dt.datetime.now(dt.timezone.utc).date().isoformat()
+        if body.ai_mode not in AI_MODES:raise HTTPException(400,"AI rejimi noto‘g‘ri")
+        paid_ids=list(dict.fromkeys(m.strip() for m in body.paid_ids if isinstance(m,str) and m.strip()))
+        if body.paid:
+            if not paid_ids or any(len(m)>200 or m.endswith(":free") for m in paid_ids):raise HTTPException(400,"Pullik model API ID larini qo‘lda tanlang")
+            if not body.approve_today:raise HTTPException(400,"Bugungi pullik xarajatni tasdiqlang")
+            if not PAID_KEY or PAID_KEY==EXPLABS:raise HTTPException(400,"Render’da alohida EXPLABS_PAID_API_KEY kerak")
+            if not math.isfinite(body.paid_budget) or not math.isfinite(PAID_LIMIT) or not 0<body.paid_budget<=PAID_LIMIT:
+                raise HTTPException(400,"Kunlik summa Render dagi AI_PAID_DAILY_USD chegarasidan oshmasin")
+            try:
+                async with httpx.AsyncClient(timeout=10) as client:
+                    r=await client.get("https://api.experientiallabs.ai/api/v1/key",headers={"Authorization":"Bearer "+PAID_KEY})
+                    r.raise_for_status()
+                    info=r.json()["data"]
+                    catalog_response=await client.get("https://api.experientiallabs.ai/v1/models",headers={"Authorization":"Bearer "+PAID_KEY})
+                    catalog_response.raise_for_status()
+                    known={x["id"] for x in catalog_response.json().get("data",[]) if isinstance(x,dict) and isinstance(x.get("id"),str) and text_model(x)}
+                    if not set(paid_ids)<=known:raise ValueError("model unavailable")
+                    cap=info.get("limit")
+                    if info.get("limit_reset")!="daily" or not isinstance(cap,(int,float)) or not 0<cap<=body.paid_budget:
+                        raise ValueError("cap")
+            except Exception:
+                raise HTTPException(400,"Provayder kalitida mos kunlik xarajat chegarasi tasdiqlanmadi")
+        updated={"free":body.free,"paid":body.paid,"discovery":body.discovery,"paid_day":today if body.paid else "","paid_budget":body.paid_budget if body.paid else 0.0,"paid_ids":paid_ids if body.paid else [],"ai_mode":body.ai_mode}
+        await asyncio.to_thread(persist_settings,updated)
+        AI_SETTINGS.update(updated)
+        for symbol,state in STATES.items():
+            state["pending"]=None
+            state["signal"]="WAIT"
+            state["votes"]=[]
+            state["strategies"]={}
+            state["engine_version"]=""
+            state["strategy_scans"]={}
+            state["last_poll"]=0
+            state["note"]="AI sozlamalari yangilandi; keyingi tahlil kutilmoqda"
+            await asyncio.to_thread(persist,symbol)
+    return settings_view()
+
+@app.post("/api/ai-settings/discover")
+async def discover_now():
+    async with httpx.AsyncClient(timeout=15) as client:
+        await refresh_catalog(client,force=True)
+    return {"ok":not bool(CATALOG["error"]),"count":len(CATALOG["models"])}
+
+@app.post("/api/scan")
+async def scan(symbol:str="XAU/USD"):
+    if not READY or not STORE_OK:
+        raise HTTPException(503,"Configure market, AI, and database credentials")
+    if symbol not in STATES:
+        raise HTTPException(400,"Unsupported symbol")
+    if not analysis_enabled(symbol):raise HTTPException(409,"Analysis OFF")
+    await tick(symbol)
+    return {"ok":True}
